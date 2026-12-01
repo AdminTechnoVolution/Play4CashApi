@@ -25,6 +25,9 @@ function expectedCredit(value: unknown): { expectedCredit?: string } {
   catch { return {}; }
 }
 
+/** How long the worker keeps checking a cancelled deposit address for late funds (NOWPayments expires them sooner). */
+const CANCELLED_WATCH_MS = 8 * 86400000;
+
 @Injectable()
 export class PaymentsWorker {
   private readonly logger = new Logger(PaymentsWorker.name);
@@ -127,9 +130,11 @@ export class PaymentsWorker {
           await this.db.collection('finance_ipn').updateOne({ _id: event._id }, { $set: { processed: true, processedAt: new Date() } });
         } catch { this.logger.warn(`event=payment_ipn_pending id=${event._id}`); }
       }
-      const orders = await this.db.collection('finance_orders').find({
-        status: { $in: ['reserved', 'submitting', 'uncertain', 'waiting', 'confirming', 'partially_paid', 'verification_pending', 'processing'] },
-      }).sort({ checkedAt: 1, createdAt: 1 }).limit(30).toArray();
+      const orders = await this.db.collection('finance_orders').find({ $or: [
+        { status: { $in: ['reserved', 'submitting', 'uncertain', 'waiting', 'confirming', 'partially_paid', 'verification_pending', 'processing'] } },
+        // A cancelled address can still receive funds until the provider expires the payment; keep checking it.
+        { kind: 'deposit', status: 'cancelled', providerId: { $exists: true }, cancelledAt: { $gte: new Date(Date.now() - CANCELLED_WATCH_MS) } },
+      ] }).sort({ checkedAt: 1, createdAt: 1 }).limit(30).toArray();
       for (const order of orders) {
         try {
           if (order.kind === 'deposit' && order.providerId) await this.reconcileDeposit(order, order.providerId);
@@ -152,6 +157,8 @@ export class PaymentsWorker {
       || payment.pay_currency !== order.currency) throw new Error('PROVIDER_DEPOSIT_MISMATCH');
     if (payment.payment_status !== 'finished') {
       if (!['waiting', 'confirming', 'confirmed', 'sending', 'partially_paid', 'expired', 'failed', 'refunded'].includes(payment.payment_status)) return;
+      // A cancelled deposit stays cancelled while nothing arrives; any payment activity revives it.
+      if (order.status === 'cancelled' && ['waiting', 'expired', 'failed'].includes(payment.payment_status)) return;
       await this.db.collection('finance_orders').updateOne({ _id: order._id, status: { $nin: ['confirmed', 'review'] } },
         { $set: { providerId, status: payment.payment_status === 'confirmed' ? 'confirming' : payment.payment_status } });
       return;

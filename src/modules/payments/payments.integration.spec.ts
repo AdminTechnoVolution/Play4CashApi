@@ -141,6 +141,35 @@ suite('MongoDB financial transactions and restart recovery', () => {
     expect(await payments.get(userId, String(order._id))).not.toHaveProperty('providerError');
     expect(await db.collection('finance_journals').countDocuments({})).toBe(0);
   });
+  it('cancels a deposit before payment, never after, and frees the daily limit', async () => {
+    const created = await payments.deposit(userId, 'cancel-deposit-key-0001', 'TRC20', '600');
+    expect(await payments.cancelDeposit(userId, created.id)).toMatchObject({ status: 'cancelled' });
+    expect((await payments.cancelDeposit(userId, created.id)).status).toBe('cancelled');
+    // The worker never creates a provider payment for an order cancelled while still `created`.
+    await worker.submitDeposit(await db.collection('finance_orders').findOne({ _id: new Types.ObjectId(created.id) }));
+    expect(provider.createDeposit).not.toHaveBeenCalled();
+    // A cancelled order no longer counts against the 1000 USDT limit.
+    const waiting = await payments.deposit(userId, 'cancel-deposit-key-0002', 'TRC20', '600');
+    await db.collection('finance_orders').updateOne({ _id: new Types.ObjectId(waiting.id) }, { $set: { status: 'waiting', providerId: 'cancel-1' } });
+    expect((await payments.cancelDeposit(userId, waiting.id)).status).toBe('cancelled');
+    const confirming = await payments.deposit(userId, 'cancel-deposit-key-0003', 'TRC20', '10');
+    await db.collection('finance_orders').updateOne({ _id: new Types.ObjectId(confirming.id) }, { $set: { status: 'confirming' } });
+    await expect(payments.cancelDeposit(userId, confirming.id)).rejects.toThrow('DEPOSIT_NOT_CANCELLABLE');
+    await expect(payments.cancelDeposit(otherId, waiting.id)).rejects.toThrow('PAYMENT_NOT_FOUND');
+  });
+  it('still credits funds that reach a cancelled deposit address', async () => {
+    const order = { _id: new Types.ObjectId(), userId, kind: 'deposit', key: randomUUID(), amount: '10.000000', currency: 'usdttrc20',
+      status: 'cancelled', providerId: 'late-1', cancelledAt: new Date() };
+    await db.collection('finance_orders').insertOne(order);
+    const payment = { payment_id: 'late-1', order_id: String(order._id), pay_currency: 'usdttrc20', pay_amount: '10' };
+    provider.deposit.mockResolvedValueOnce({ ...payment, payment_status: 'waiting' });
+    await worker.reconcileDeposit(order, 'late-1');
+    expect(await db.collection('finance_orders').findOne({ _id: order._id })).toMatchObject({ status: 'cancelled' });
+    provider.deposit.mockResolvedValueOnce({ ...payment, payment_status: 'finished', outcome_currency: 'usdttrc20', outcome_amount: '9.5', actually_paid: '10' });
+    await worker.reconcileDeposit(order, 'late-1');
+    expect(await db.collection('finance_orders').findOne({ _id: order._id })).toMatchObject({ status: 'confirmed', credited: '9.500000' });
+    expect(await ledger.balances(userId)).toMatchObject({ available: '9.500000' });
+  });
   it('accepts a sandbox deposit without local country or KYC provisioning', async () => {
     await db.collection('finance_eligibility').deleteMany({});
     const order = await payments.deposit(userId, 'global-deposit-key-0001', 'TRC20', '10');

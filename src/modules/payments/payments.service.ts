@@ -27,6 +27,9 @@ const median = (values: Decimal[]) => {
   const middle = Math.floor(sorted.length / 2);
   return sorted.length % 2 ? sorted[middle] : sorted[middle - 1].plus(sorted[middle]).div(2);
 };
+/** Deposits the player may cancel: nothing has been paid to the address yet. */
+export const CANCELLABLE_DEPOSIT = ['created', 'waiting'];
+
 @Injectable()
 export class PaymentsService implements OnModuleInit {
   private readonly minimums = new Map<string, { value: Promise<string>; expiresAt: number }>();
@@ -173,7 +176,7 @@ export class PaymentsService implements OnModuleInit {
       }
       // Every live or credited deposit counts: requested amount, or the credited one if the player sent more.
       const since = new Date(Date.now() - 86400000);
-      const recent = await orders.find({ userId, kind: 'deposit', status: { $nin: ['expired', 'failed', 'refunded', 'rejected'] },
+      const recent = await orders.find({ userId, kind: 'deposit', status: { $nin: ['expired', 'failed', 'refunded', 'rejected', 'cancelled'] },
         $or: [{ createdAt: { $gte: since } }, { confirmedAt: { $gte: since } }] }, { session }).toArray();
       const total = recent.reduce((sum, o) => sum.plus(Decimal.max(o.amount, o.credited ?? '0')), new Decimal(0));
       if (depositLimitExceeded(amount, total.toFixed(6), this.policy.depositLimit24h())) throw new BadRequestException('DEPOSIT_DAILY_LIMIT');
@@ -181,6 +184,22 @@ export class PaymentsService implements OnModuleInit {
     });
     // The durable worker creates the provider payment under the shared merchant rate limit.
     return this.get(userId, String(order._id));
+  }
+
+  /**
+   * The player abandons a deposit before any payment is seen. Only `created` (no provider payment yet) and `waiting`
+   * (address issued, nothing received) qualify; the conditional update loses any race with the worker or an IPN.
+   * Funds that still reach a cancelled address are credited: the worker keeps reconciling cancelled deposits.
+   */
+  async cancelDeposit(userId: string, id: string) {
+    const result = await this.db.collection('finance_orders').findOneAndUpdate(
+      { _id: new Types.ObjectId(id), userId, kind: 'deposit', status: { $in: CANCELLABLE_DEPOSIT } },
+      { $set: { status: 'cancelled', cancelledAt: new Date() } }, { returnDocument: 'after' });
+    if (result) return this.expose(result);
+    const current = await this.db.collection('finance_orders').findOne({ _id: new Types.ObjectId(id), userId, kind: 'deposit' });
+    if (!current) throw new NotFoundException('PAYMENT_NOT_FOUND');
+    if (current.status === 'cancelled') return this.expose(current);
+    throw new ConflictException('DEPOSIT_NOT_CANCELLABLE');
   }
 
   async receiveIpn(body: any, signature?: string) {

@@ -38,6 +38,8 @@ export class PaymentsController {
   deposit(@CurrentUser() user: JwtPayload, @Body() dto: DepositDto, @Headers('idempotency-key') key: string) {
     return this.payments.deposit(user.id, key, dto.network, dto.amount);
   }
+  @Post('deposits/:id/cancel') @RateLimit({ limit: 10, ttlMs: 60000 })
+  cancelDeposit(@CurrentUser() user: JwtPayload, @Param() params: OrderParams) { return this.payments.cancelDeposit(user.id, params.id); }
   @Post('withdrawal-quotes') @RateLimit({ limit: 10, ttlMs: 60000 })
   quote(@CurrentUser() user: JwtPayload, @Body() dto: QuoteDto) { return this.payments.quote(user.id, dto.network, dto.address, dto.amount); }
   @Post('withdrawals') @RateLimit({ limit: 5, ttlMs: 60000 })
