@@ -18,6 +18,7 @@ import { commandMetrics } from '../../common/reliable-commands/metrics';
 import { commandQueueDepth } from '../../common/reliable-commands/reliable-commands';
 import { idempotencyKey } from './payments.service';
 import { assertWithdrawalAuthorization } from './withdrawal-authorization';
+import { nowPaymentsMode } from './nowpayments-mode';
 class Params { @IsMongoId() id: string; }
 class Decision {
   @IsIn(['approve', 'reject']) decision: 'approve' | 'reject';
@@ -59,7 +60,7 @@ export class PaymentsAdminController {
       this.db.collection('game_disconnects').countDocuments({ completed: false }),
     ]);
     return { uncertain, pendingEvents: pendingCommands, reservedWithdrawals: reserved,
-      houseBalance: house?.balance?.toString() ?? '0.000000', sandboxOnly: true, commands: commandMetrics(), commandQueueDepth: commandQueueDepth(), liquidityBlocked, stalledReservations, pendingDisconnects };
+      houseBalance: house?.balance?.toString() ?? '0.000000', sandboxOnly: nowPaymentsMode(key => process.env[key]) !== 'live', commands: commandMetrics(), commandQueueDepth: commandQueueDepth(), liquidityBlocked, stalledReservations, pendingDisconnects };
   }
   @Get('journals') journals() {
     return this.db.collection('finance_journals').find({}).sort({ createdAt: -1 }).limit(100).toArray();

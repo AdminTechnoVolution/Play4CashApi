@@ -26,6 +26,7 @@ import {
   HouseTreasuryConfig,
   HouseTreasuryConfigDocument,
 } from './schemas/house-treasury-config.schema';
+import { nowPaymentsMode } from '../payments/nowpayments-mode';
 import {
   CreateHouseAdjustmentDto,
   CreateHouseWithdrawalDto,
@@ -148,7 +149,7 @@ export class HouseTreasuryService implements OnModuleInit {
     if (process.env.FINANCE_V2_ENABLED === 'true') {
       const account = await this.connection.collection('finance_accounts').findOne({ account: 'house:main' });
       return { currency: 'USDT', house_balance: account?.balance?.toString() ?? '0.000000',
-        finance_v2: true, sandbox_only: true, reconciliation_difference: null };
+        finance_v2: true, sandbox_only: nowPaymentsMode(key => process.env[key]) !== 'live', reconciliation_difference: null };
     }
     await this.reconcileCasualGameFees();
     const [totals, users] = await Promise.all([

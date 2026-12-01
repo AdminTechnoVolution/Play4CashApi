@@ -27,7 +27,7 @@ export class PaymentsController {
     private readonly policy: PaymentsPolicy) {}
   @Get('networks') networks() { return this.payments.networkOptions(); }
   @Get('balance') balance(@CurrentUser() user: JwtPayload) { return this.ledger.balances(user.id); }
-  @Get('limits') limits() { return { depositLimit24h: this.policy.depositLimit24h() }; }
+  @Get('limits') limits() { return { depositLimit24h: this.policy.depositLimit24h(), sandbox: this.policy.mode() !== 'live' }; }
   @Get('orders') history(@CurrentUser() user: JwtPayload) { return this.payments.history(user.id); }
   @Get('orders/:id') get(@CurrentUser() user: JwtPayload, @Param() params: OrderParams) { return this.payments.get(user.id, params.id); }
   @Post('fund-return-requests') @RateLimit({ limit: 3, ttlMs: 60000 })

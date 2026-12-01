@@ -54,3 +54,24 @@ describe('NOWPayments sandbox requests', () => {
       params: { currency_from: 'usdtbsc', currency_to: 'usdttrc20', is_fixed_rate: false, is_fee_paid_by_user: false } }));
   });
 });
+
+describe('NOWPayments live mode', () => {
+  afterEach(() => jest.restoreAllMocks());
+  const live = { NOWPAYMENTS_BASE_URL: 'https://api.nowpayments.io/v1', NOWPAYMENTS_LIVE: 'true', NOWPAYMENTS_API_KEY: 'fixture' };
+  it('sends no sandbox case to the live provider', async () => {
+    const request = jest.spyOn(axios, 'request').mockResolvedValue({ data: { payment_id: '1' } });
+    await new NowPaymentsClient(new ConfigService({ ...live, NOWPAYMENTS_SANDBOX_CASE: 'failed' })).createDeposit('order', '10', 'usdttrc20', 'https://gateway.test/ipn');
+    expect(request).toHaveBeenCalledWith(expect.objectContaining({ baseURL: live.NOWPAYMENTS_BASE_URL }));
+    expect((request.mock.calls[0][0] as { data: Record<string, unknown> }).data).not.toHaveProperty('case');
+  });
+  it.each([
+    { NOWPAYMENTS_BASE_URL: 'https://api.nowpayments.io/v1' },
+    { NOWPAYMENTS_BASE_URL: 'https://api-sandbox.nowpayments.io/v1', NOWPAYMENTS_LIVE: 'true' },
+    { NOWPAYMENTS_BASE_URL: 'https://evil.example/v1', NOWPAYMENTS_LIVE: 'true' },
+  ])('refuses to contact any provider when URL and NOWPAYMENTS_LIVE disagree: %o', async env => {
+    const request = jest.spyOn(axios, 'request');
+    await expect(new NowPaymentsClient(new ConfigService({ ...env, NOWPAYMENTS_API_KEY: 'fixture' })).balances())
+      .rejects.toThrow('NOWPAYMENTS_MODE_MISCONFIGURED');
+    expect(request).not.toHaveBeenCalled();
+  });
+});

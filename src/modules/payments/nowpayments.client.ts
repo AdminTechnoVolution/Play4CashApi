@@ -6,6 +6,7 @@ import axios from 'axios';
 import { createHmac, timingSafeEqual } from 'crypto';
 import { canonical } from './canonical';
 import { SETTLEMENT_CURRENCY } from './payments-policy.service';
+import { nowPaymentsMode } from './nowpayments-mode';
 
 export function parseProviderJson(raw: string): any {
   // Preserve numeric tokens as decimal strings rather than losing precision in JSON.parse.
@@ -60,10 +61,8 @@ export class NowPaymentsClient {
   }
   private async request(method: 'GET' | 'POST', path: string, data?: unknown, token?: string) {
     const baseURL = this.config.get<string>('NOWPAYMENTS_BASE_URL');
-    // This rollout is sandbox-only until game accounting and operational validation are complete.
-    if (baseURL !== 'https://api-sandbox.nowpayments.io/v1') {
-      throw new ServiceUnavailableException('NOWPAYMENTS_SANDBOX_REQUIRED');
-    }
+    // Only the sandbox URL, or the live URL with NOWPAYMENTS_LIVE=true, may be contacted.
+    if (!this.mode()) throw new ServiceUnavailableException('NOWPAYMENTS_MODE_MISCONFIGURED');
     const key = this.config.get<string>('NOWPAYMENTS_API_KEY');
     if (!key) throw new ServiceUnavailableException('NOWPAYMENTS_NOT_CONFIGURED');
     try {
@@ -102,9 +101,10 @@ export class NowPaymentsClient {
       // Fee paid by user doubles the service fee (1% vs 0.5%) and raises minimums without charging the payer more
       // for same-currency payments, so the merchant settles each deposit net of fees instead.
       ipn_callback_url: callback, is_fee_paid_by_user: false,
-      // NOWPayments sandbox emulates payment processing for this scenario; no chain funds sent.
-      case: this.sandboxCase() });
+      // In sandbox NOWPayments emulates payment processing for this scenario; live never sends a test case.
+      ...(this.mode() === 'sandbox' ? { case: this.sandboxCase() } : {}) });
   }
+  mode() { return nowPaymentsMode(key => this.config.get<string>(key)); }
   private sandboxCase(): string {
     const value = this.config.get<string>('NOWPAYMENTS_SANDBOX_CASE') || 'success';
     if (!['success', 'common', 'partially_paid', 'failed'].includes(value)) {
