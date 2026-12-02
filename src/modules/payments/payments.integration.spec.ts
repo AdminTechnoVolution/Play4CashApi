@@ -31,7 +31,7 @@ suite('MongoDB financial transactions and restart recovery', () => {
   const config = new ConfigService(env);
   const provider: any = { claimSubmissionSlot: jest.fn(async () => true), deposit: jest.fn(), authenticate: jest.fn(async () => 'test-token'),
     balances: jest.fn(async () => ({ usdttrc20: { amount: '100000.000000' } })),
-    payoutFee: jest.fn(async () => ({ fee: '1' })), createPayout: jest.fn(), verifyPayout: jest.fn(), payout: jest.fn(),
+    payoutFee: jest.fn(async () => ({ fee: '1' })), createPayout: jest.fn(), verifyPayout: jest.fn(), payout: jest.fn(), listPayouts: jest.fn(),
     merchantCoins: jest.fn(async () => ({ selectedCurrencies: ['usdttrc20'] })),
     minimum: jest.fn(async () => ({ min_amount: '1' })), createDeposit: jest.fn(),
     validateAddress: jest.fn(async () => ({})), verify: jest.fn(() => true) };
@@ -391,6 +391,82 @@ suite('MongoDB financial transactions and restart recovery', () => {
     expect(await db.collection('finance_admin_audit').countDocuments({ orderId: String(id) })).toBe(1);
     expect(provider.createPayout).not.toHaveBeenCalled();
     expect(await db.collection('finance_journals').countDocuments({})).toBe(0);
+  });
+  async function uncertainWithdrawal(extra: Record<string, unknown> = {}) {
+    await fund('100');
+    const id = new Types.ObjectId();
+    await ledger.transaction(session => ledger.post(`withdrawal:reserve:${id}`, [
+      { account: `user:${userId}:available`, amount: '-11' }, { account: `user:${userId}:withdrawals`, amount: '11' },
+    ], session));
+    const order = { _id: id, userId, kind: 'withdrawal', key: randomUUID(), amount: '11.000000', net: '10.000000', fee: '1.000000',
+      currency: 'usdtmatic', network: 'POLYGON', address: '0xAbC0000000000000000000000000000000000001', status: 'uncertain',
+      reservedAt: new Date(Date.now() - 3600000), submittedAt: new Date(Date.now() - 3600000), ...extra };
+    await db.collection('finance_orders').insertOne(order);
+    await sealWithdrawal(order);
+    return order;
+  }
+  async function requestAbsence(id: Types.ObjectId) {
+    const admin = new PaymentsAdminController(db, config, ledger);
+    await admin.requestAbsenceCheck({ id: otherId } as any, { id: String(id) }, { reason: 'Payout not created: 2FA lock', code: totp('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ') }, randomUUID());
+    return db.collection('finance_resolution_requests').findOne({ orderId: String(id), type: 'absence' });
+  }
+  it('moves an uncertain withdrawal to review only after the full provider payout list proves absence, then rejects once', async () => {
+    const order = await uncertainWithdrawal();
+    const request = await requestAbsence(order._id);
+    provider.listPayouts.mockImplementation(async (page: number) => ({ payouts: page === 0
+      ? [{ id: 'other-1', address: '0xdead', currency: 'usdtmatic', unique_external_id: 'someone-else' }] : [] }));
+    await Promise.all([worker.resolveUncertain(request), worker.resolveUncertain(request)]);
+    const moved = await db.collection('finance_orders').findOne({ _id: order._id });
+    expect(moved).toMatchObject({ status: 'review', reviewReason: 'provider_absence_verified' });
+    expect((await db.collection('finance_resolution_requests').findOne({ _id: request!._id }))?.status).toBe('verified');
+    expect(await db.collection('finance_admin_audit').countDocuments({ orderId: String(order._id), decision: 'verify_provider_absence' })).toBe(1);
+    expect(await db.collection('finance_journals').countDocuments({ operationId: { $regex: 'reject' } })).toBe(0);
+    const admin = new PaymentsAdminController(db, config, ledger);
+    await admin.decide({ id: otherId } as any, { id: String(order._id) }, { decision: 'reject', reason: 'Payout never created', code: totp('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', Date.now() + 30000) } as any, randomUUID());
+    expect(await ledger.balances(userId)).toMatchObject({ available: '100.000000', reserved: '0.000000' });
+    expect(provider.createPayout).not.toHaveBeenCalled();
+  });
+  it('keeps the order uncertain when the provider lists a payout with its external id or an unbound one to the same wallet', async () => {
+    for (const payout of [{ id: 'p-ext', address: '0xother', currency: 'usdtmatic', unique_external_id: '' },
+      { id: 'p-wallet', address: '0xabc0000000000000000000000000000000000001', currency: 'USDTMATIC', unique_external_id: null }]) {
+      await db.collection('finance_orders').deleteMany({}); await db.collection('finance_resolution_requests').deleteMany({});
+      await db.collection('finance_mfa_uses').deleteMany({}); await db.collection('finance_admin_audit').deleteMany({});
+      await db.collection('finance_accounts').deleteMany({}); await db.collection('finance_journals').deleteMany({});
+      const order = await uncertainWithdrawal();
+      if (payout.id === 'p-ext') payout.unique_external_id = String(order._id);
+      const request = await requestAbsence(order._id);
+      provider.listPayouts.mockImplementation(async (page: number) => ({ payouts: page === 0 ? [payout] : [] }));
+      await worker.resolveUncertain(request);
+      expect((await db.collection('finance_orders').findOne({ _id: order._id }))?.status).toBe('uncertain');
+      expect(await db.collection('finance_resolution_requests').findOne({ _id: request!._id })).toMatchObject({ status: 'rejected', reasonCode: 'PROVIDER_PAYOUT_FOUND', candidates: [payout.id] });
+    }
+  });
+  it('ignores same-wallet payouts already bound to other orders', async () => {
+    const order = await uncertainWithdrawal();
+    await db.collection('finance_orders').insertOne({ userId, kind: 'withdrawal', key: 'earlier-paid', status: 'confirmed', providerId: 'p-earlier' });
+    const request = await requestAbsence(order._id);
+    provider.listPayouts.mockImplementation(async (page: number) => ({ payouts: page === 0
+      ? [{ id: 'p-earlier', address: order.address, currency: 'usdtmatic', unique_external_id: 'earlier' }] : [] }));
+    await worker.resolveUncertain(request);
+    expect((await db.collection('finance_orders').findOne({ _id: order._id }))?.status).toBe('review');
+  });
+  it('leaves the check pending when the payout list is unrecognized, never ends, or the order is too recent', async () => {
+    const order = await uncertainWithdrawal();
+    const request = await requestAbsence(order._id);
+    provider.listPayouts.mockResolvedValue({ data: [] });
+    await expect(worker.resolveUncertain(request)).rejects.toThrow('PAYOUT_LIST_UNRECOGNIZED');
+    provider.listPayouts.mockResolvedValue({ payouts: [{ id: 'same-page-forever', address: '0xdead', currency: 'usdtmatic' }] });
+    await expect(worker.resolveUncertain(request)).rejects.toThrow('PAYOUT_LIST_INCOMPLETE');
+    await db.collection('finance_orders').updateOne({ _id: order._id }, { $set: { submittedAt: new Date() } });
+    provider.listPayouts.mockClear();
+    await worker.resolveUncertain(request);
+    expect(provider.listPayouts).not.toHaveBeenCalled();
+    expect((await db.collection('finance_orders').findOne({ _id: order._id }))?.status).toBe('uncertain');
+    expect((await db.collection('finance_resolution_requests').findOne({ _id: request!._id }))?.status).toBe('pending');
+  });
+  it('refuses an absence check for a withdrawal that already has provider identifiers', async () => {
+    const order = await uncertainWithdrawal({ batchId: 'batch-1' });
+    await expect(requestAbsence(order._id)).rejects.toThrow('ORDER_NOT_UNBOUND_UNCERTAIN_WITHDRAWAL');
   });
   it('rolls back the journal and both accounts when interrupted before commit', async () => {
     await expect(ledger.transaction(async s => {

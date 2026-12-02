@@ -25,6 +25,11 @@ function expectedCredit(value: unknown): { expectedCredit?: string } {
   catch { return {}; }
 }
 
+/** An uncertain payout is checked for absence only after the provider has had time to list anything it created. */
+const ABSENCE_SETTLE_MS = 15 * 60000;
+const ABSENCE_PAGE_SIZE = 100;
+const ABSENCE_MAX_PAGES = 50;
+
 /** How long the worker keeps checking a cancelled deposit address for late funds (NOWPayments expires them sooner). */
 const CANCELLED_WATCH_MS = 8 * 86400000;
 
@@ -107,7 +112,7 @@ export class PaymentsWorker {
       const resolutions = await this.db.collection('finance_resolution_requests').find({ status: 'pending' }).sort({ checkedAt: 1, createdAt: 1 }).limit(10).toArray();
       for (const request of resolutions) {
         try { await this.resolveUncertain(request); }
-        catch { this.logger.warn(`event=payment_resolution_pending id=${request._id}`); }
+        catch (error) { this.logger.warn(`event=payment_resolution_pending id=${request._id} ${describeError(error)}`); }
         finally { await this.db.collection('finance_resolution_requests').updateOne({ _id: request._id }, { $set: { checkedAt: new Date() } }); }
       }
       const inbox = await this.db.collection('finance_ipn').find({ processed: false }).sort({ receivedAt: 1 }).limit(30).toArray();
@@ -198,6 +203,7 @@ export class PaymentsWorker {
       await this.db.collection('finance_resolution_requests').updateOne({ _id: request._id, status: 'pending' }, { $set: { status: 'obsolete', completedAt: new Date() } });
       return;
     }
+    if (request.type === 'absence') return this.proveWithdrawalAbsence(request, order);
     const result = order.kind === 'deposit' ? await this.provider.deposit(request.providerId)
       : await this.provider.payout(request.providerId, await this.provider.authenticate());
     // Address and amount alone are insufficient: a different payout could have the same values.
@@ -220,6 +226,57 @@ export class PaymentsWorker {
         decision: 'bind_verified_provider_id', providerId: request.providerId, reason: request.reason, createdAt: new Date() }, { session });
     });
     // Normal reconciliation applies confirmed provider results; binding alone never moves money.
+  }
+
+  /**
+   * Moves an uncertain withdrawal to review only after the provider's own payout list shows nothing that could be it.
+   * Any payout with this order's external id, or to the same address and currency, blocks the release: the admin
+   * must then bind it instead. An incomplete or unrecognized listing throws and the request stays pending.
+   */
+  async proveWithdrawalAbsence(request: any, order: any) {
+    const reject = (reasonCode: string, extra: Record<string, unknown> = {}) => this.db.collection('finance_resolution_requests')
+      .updateOne({ _id: request._id, status: 'pending' }, { $set: { status: 'rejected', reasonCode, completedAt: new Date(), ...extra } });
+    if (order.kind !== 'withdrawal' || order.batchId) return reject('ORDER_NOT_UNBOUND_UNCERTAIN_WITHDRAWAL');
+    const sentAt = order.submittedAt ?? order.reservedAt ?? order.createdAt;
+    if (!sentAt || Date.now() - new Date(sentAt).getTime() < ABSENCE_SETTLE_MS) return;
+    const token = await this.provider.authenticate();
+    const seen = new Map<string, any>();
+    let complete = false;
+    // Page numbering (0- or 1-based) and the page-size cap are not documented: read until a page comes back empty.
+    for (let page = 0; page < ABSENCE_MAX_PAGES; page++) {
+      const result = await this.provider.listPayouts(page, ABSENCE_PAGE_SIZE, token);
+      if (!result || !Array.isArray(result.payouts)) throw new Error('PAYOUT_LIST_UNRECOGNIZED');
+      if (result.payouts.length === 0) { complete = true; break; }
+      for (const payout of result.payouts) {
+        if (!payout || payout.id === undefined || payout.id === null) throw new Error('PAYOUT_LIST_UNRECOGNIZED');
+        seen.set(String(payout.id), payout);
+      }
+    }
+    if (!complete) throw new Error('PAYOUT_LIST_INCOMPLETE');
+    const orderId = String(order._id);
+    const address = String(order.address).toLowerCase();
+    const sameDestination = [...seen.values()].filter(payout => String(payout.unique_external_id ?? '') !== orderId
+      && String(payout.address ?? '').toLowerCase() === address && String(payout.currency ?? '').toLowerCase() === order.currency);
+    // A payout to the same wallet already bound to another order is that order's, not this one's.
+    const bound = new Set((await this.db.collection('finance_orders').find({ _id: { $ne: order._id },
+      providerId: { $in: sameDestination.map(p => String(p.id)) } }, { projection: { providerId: 1 } }).toArray()).map(o => String(o.providerId)));
+    const matches = [...seen.values()].filter(payout => String(payout.unique_external_id ?? '') === orderId)
+      .concat(sameDestination.filter(payout => !bound.has(String(payout.id))));
+    if (matches.length) {
+      this.logger.warn(`event=payout_absence_disproved id=${orderId} candidates=${matches.map(m => m.id).join(',')}`);
+      return reject('PROVIDER_PAYOUT_FOUND', { candidates: matches.slice(0, 20).map(m => String(m.id)) });
+    }
+    await this.ledger.transaction(async session => {
+      const moved = await this.db.collection('finance_orders').updateOne(
+        { _id: order._id, status: 'uncertain', providerId: { $exists: false }, batchId: { $exists: false } },
+        { $set: { status: 'review', reviewReason: 'provider_absence_verified', absenceVerifiedAt: new Date(), resolutionRequestId: request._id } }, { session });
+      if (!moved.modifiedCount) return;
+      await this.db.collection('finance_resolution_requests').updateOne({ _id: request._id, status: 'pending' },
+        { $set: { status: 'verified', completedAt: new Date(), payoutsChecked: seen.size } }, { session });
+      await this.db.collection('finance_admin_audit').insertOne({ orderId, adminId: request.adminId, decision: 'verify_provider_absence',
+        payoutsChecked: seen.size, reason: request.reason, createdAt: new Date() }, { session });
+    });
+    // Moving to review never moves money: the admin still decides, and rejection releases the reserve through the ledger.
   }
 
   async submitWithdrawal(order: any) {

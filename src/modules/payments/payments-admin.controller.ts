@@ -39,6 +39,10 @@ class ReconciliationRequest {
   @IsString() @Length(10, 500) reason: string;
   @IsString() @Matches(/^\d{6}$/) code: string;
 }
+class AbsenceRequest {
+  @IsString() @Length(10, 500) reason: string;
+  @IsString() @Matches(/^\d{6}$/) code: string;
+}
 @AdminRoute()
 @UseGuards(AdminAuthGuard)
 @Controller('admin/payments')
@@ -131,6 +135,29 @@ export class PaymentsAdminController {
         adminId: admin.id, reason: body.reason, status: 'pending', createdAt: new Date() }, { session });
       const result = { status: 'pending', message: 'El trabajador verificará la identidad de la operación antes de vincularla.' };
       await this.db.collection('finance_admin_audit').insertOne({ _id: requestId as any, adminId: admin.id, orderId: params.id, hash, result, reason: body.reason, decision: 'request_provider_resolution', createdAt: new Date() }, { session });
+      return result;
+    });
+  }
+  /** Asks the worker to prove, from the provider's payout list, that an uncertain withdrawal never created a payout. */
+  @Post('verify-absence/:id') @RateLimit({ limit: 10, ttlMs: 60000 })
+  async requestAbsenceCheck(@CurrentUser() admin: JwtPayload, @Param() params: Params, @Body() body: AbsenceRequest, @Headers('idempotency-key') rawKey: string) {
+    const requestId = `admin:absence:${admin.id}:${idempotencyKey(rawKey)}`;
+    const hash = fingerprint({ orderId: params.id, reason: body.reason });
+    return this.ledger.transaction(async session => {
+      const previous = await this.db.collection('finance_admin_audit').findOne({ _id: requestId as any }, { session });
+      if (previous) {
+        if (previous.hash !== hash) throw new ConflictException('IDEMPOTENCY_CONFLICT');
+        return previous.result;
+      }
+      await this.consumeMfa(admin.id, body.code, session);
+      const order = await this.db.collection('finance_orders').findOne({ _id: new Types.ObjectId(params.id), kind: 'withdrawal', status: 'uncertain' }, { session });
+      if (!order || order.providerId || order.batchId) throw new ConflictException('ORDER_NOT_UNBOUND_UNCERTAIN_WITHDRAWAL');
+      const open = await this.db.collection('finance_resolution_requests').findOne({ orderId: params.id, type: 'absence', status: 'pending' }, { session });
+      if (open) throw new ConflictException('ABSENCE_CHECK_ALREADY_PENDING');
+      await this.db.collection('finance_resolution_requests').insertOne({ orderId: params.id, type: 'absence',
+        adminId: admin.id, reason: body.reason, status: 'pending', createdAt: new Date() }, { session });
+      const result = { status: 'pending', message: 'El trabajador comprobará en NOWPayments que el payout no existe antes de pasar el retiro a revisión.' };
+      await this.db.collection('finance_admin_audit').insertOne({ _id: requestId as any, adminId: admin.id, orderId: params.id, hash, result, reason: body.reason, decision: 'request_provider_absence_check', createdAt: new Date() }, { session });
       return result;
     });
   }

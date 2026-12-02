@@ -158,4 +158,8 @@ export class NowPaymentsClient {
     return this.request('POST', `/payout/${encodeURIComponent(batchId)}/verify`, { verification_code: code }, token);
   }
   payout(id: string, token: string) { return this.request('GET', `/payout/${encodeURIComponent(id)}`, undefined, token); }
+  /** One page of this account's payouts (GET /v1/payout), newest first. */
+  listPayouts(page: number, limit: number, token: string) {
+    return this.request('GET', '/payout', { order_by: 'dateCreated', order: 'desc', limit, page }, token);
+  }
 }
