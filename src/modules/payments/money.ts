@@ -19,6 +19,16 @@ export function positiveMoney(value: unknown): string {
   if (new Decimal(normalized).lte(0)) throw new BadRequestException('AMOUNT_MUST_BE_POSITIVE');
   return normalized;
 }
+/**
+ * A fee quoted by NOWPayments, which may carry more than 6 decimals (e.g. 4.67934833). Rounded up to USDT precision
+ * so the player, not the house, covers the fraction. Quote and worker must use this same rounding to agree.
+ */
+export function providerFee(value: unknown): string {
+  let fee: Decimal;
+  try { fee = new Decimal(String(value)); } catch { throw new BadRequestException('INVALID_PROVIDER_FEE'); }
+  if (value === null || value === undefined || !fee.isFinite() || fee.isNegative()) throw new BadRequestException('INVALID_PROVIDER_FEE');
+  return fee.toDecimalPlaces(6, Decimal.ROUND_UP).toFixed(6);
+}
 export function bsonMoney(value: string): Types.Decimal128 {
   return Types.Decimal128.fromString(money(value, true));
 }

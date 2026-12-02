@@ -6,10 +6,10 @@ import { randomInt, randomUUID } from 'crypto';
 import * as bcrypt from 'bcryptjs';
 import Decimal from 'decimal.js';
 import { LedgerService } from './ledger.service';
-import { NowPaymentsClient } from './nowpayments.client';
+import { NowPaymentsClient, NowPaymentsRejectedError } from './nowpayments.client';
 import { PaymentsPolicy, WITHDRAWAL_NETWORKS } from './payments-policy.service';
 import { fingerprint } from './canonical';
-import { positiveMoney, money, reviewRequired, depositLimitExceeded } from './money';
+import { positiveMoney, money, providerFee, reviewRequired, depositLimitExceeded } from './money';
 import { EmailService } from '../../common/email/email.service';
 import { assertFinanceEligibility } from './eligibility';
 import { withdrawalAuthorization } from './withdrawal-authorization';
@@ -217,14 +217,58 @@ export class PaymentsService implements OnModuleInit {
     const net = positiveMoney(rawNet);
     if (!WITHDRAWAL_NETWORKS.has(network)) throw new BadRequestException('WITHDRAWAL_NETWORK_UNAVAILABLE');
     const currency = await this.currency(network);
-    await this.provider.validateAddress(currency, address);
+    try {
+      await this.provider.validateAddress(currency, address);
+    } catch (error) {
+      // An explicit provider rejection here means the address itself is not valid for this network.
+      if (error instanceof NowPaymentsRejectedError) throw new BadRequestException('INVALID_WITHDRAWAL_ADDRESS');
+      throw error;
+    }
     const result = await this.provider.payoutFee(currency, net);
-    const fee = money(String(result.fee));
+    const fee = providerFee(result?.fee);
     const amount = money(new Decimal(net).plus(fee).toFixed(6));
     const quote = { _id: new Types.ObjectId(), userId, network, currency, address, net, fee, amount,
       expiresAt: new Date(Date.now() + 120000), createdAt: new Date() };
     await this.db.collection('finance_quotes').insertOne(quote);
     return { id: String(quote._id), network, address, net, fee, amount, expiresAt: quote.expiresAt };
+  }
+  /**
+   * What a withdrawal costs before an address is given: the provider fee for the requested amount, the total that
+   * leaves the balance, and the most the player can receive once the fee is taken. Read-only; it reserves nothing.
+   */
+  async withdrawalEstimate(userId: string, network: string, rawNet?: string) {
+    this.policy.enabled('withdrawals');
+    await this.policy.eligibility(userId);
+    if (!WITHDRAWAL_NETWORKS.has(network)) throw new BadRequestException('WITHDRAWAL_NETWORK_UNAVAILABLE');
+    const currency = await this.currency(network);
+    const { available } = await this.ledger.balances(userId);
+    const fee = async (amount: string) => providerFee((await this.provider.payoutFee(currency, amount))?.fee);
+    let requested: { net: string; fee: string; total: string; enough: boolean } | null = null;
+    if (rawNet !== undefined) {
+      const net = positiveMoney(rawNet);
+      const requestedFee = await fee(net);
+      const total = money(new Decimal(net).plus(requestedFee).toFixed(6));
+      requested = { net, fee: requestedFee, total, enough: new Decimal(total).lte(available) };
+    }
+    return { network, asset: 'USDT', available, maxNet: await this.maxWithdrawal(available, fee), requested, quotedAt: new Date() };
+  }
+  /** Largest amount (2 decimals, rounded down) whose net plus provider fee fits the balance; null if the fee is unknown. */
+  private async maxWithdrawal(available: string, fee: (amount: string) => Promise<string>): Promise<string | null> {
+    const balance = new Decimal(available);
+    if (balance.lte(0)) return money('0');
+    const floor = (value: Decimal) => Decimal.max(0, value.toDecimalPlaces(2, Decimal.ROUND_DOWN));
+    try {
+      // The fee can depend on the amount, so check it again at the candidate and step down if it no longer fits.
+      let candidate = floor(balance.minus(await fee(balance.toFixed(6))));
+      for (let i = 0; i < 3 && candidate.gt(0); i++) {
+        const atCandidate = new Decimal(await fee(candidate.toFixed(6)));
+        if (candidate.plus(atCandidate).lte(balance)) break;
+        candidate = floor(balance.minus(atCandidate));
+      }
+      return money(candidate.toFixed(6));
+    } catch {
+      return null;
+    }
   }
   async requestWithdrawal(userId: string, key: string, quoteId: string) {
     this.policy.enabled('withdrawals');

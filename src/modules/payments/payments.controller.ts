@@ -1,5 +1,5 @@
-import { Body, Controller, Get, Headers, HttpCode, Param, Post } from '@nestjs/common';
-import { IsMongoId, IsString, Length, Matches } from 'class-validator';
+import { Body, Controller, Get, Headers, HttpCode, Param, Post, Query } from '@nestjs/common';
+import { IsMongoId, IsOptional, IsString, Length, Matches } from 'class-validator';
 import type { JwtPayload } from '../../common/decorators/current-user.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Public } from '../../common/decorators/public.decorator';
@@ -13,6 +13,10 @@ class DepositDto {
 }
 class QuoteDto extends DepositDto {
   @IsString() @Length(10, 200) address: string;
+}
+class EstimateDto {
+  @IsString() @Length(2, 30) network: string;
+  @IsOptional() @IsString() @Matches(/^\d{1,18}(\.\d{1,6})?$/) amount?: string;
 }
 class WithdrawalDto { @IsMongoId() quoteId: string; }
 class VerifyDto { @IsString() @Matches(/^\d{6}$/) code: string; }
@@ -40,6 +44,10 @@ export class PaymentsController {
   }
   @Post('deposits/:id/cancel') @RateLimit({ limit: 10, ttlMs: 60000 })
   cancelDeposit(@CurrentUser() user: JwtPayload, @Param() params: OrderParams) { return this.payments.cancelDeposit(user.id, params.id); }
+  @Get('withdrawal-estimate') @RateLimit({ limit: 30, ttlMs: 60000 })
+  estimate(@CurrentUser() user: JwtPayload, @Query() query: EstimateDto) {
+    return this.payments.withdrawalEstimate(user.id, query.network, query.amount);
+  }
   @Post('withdrawal-quotes') @RateLimit({ limit: 10, ttlMs: 60000 })
   quote(@CurrentUser() user: JwtPayload, @Body() dto: QuoteDto) { return this.payments.quote(user.id, dto.network, dto.address, dto.amount); }
   @Post('withdrawals') @RateLimit({ limit: 5, ttlMs: 60000 })

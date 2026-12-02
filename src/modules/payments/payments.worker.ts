@@ -7,7 +7,7 @@ import Decimal from 'decimal.js';
 import { NowPaymentsClient, NowPaymentsRejectedError } from './nowpayments.client';
 import { LedgerService } from './ledger.service';
 import { PaymentsService } from './payments.service';
-import { positiveMoney } from './money';
+import { positiveMoney, providerFee } from './money';
 import { refundCancelledParticipant } from './tournament-finance';
 import { assertWithdrawalAuthorization, withdrawalAuthorization } from './withdrawal-authorization';
 import { fingerprint } from './canonical';
@@ -240,7 +240,7 @@ export class PaymentsWorker {
     const token = await this.provider.authenticate();
     const callback = this.payments.callback();
     const fee = await this.provider.payoutFee(order.currency, order.net);
-    if (!new Decimal(String(fee.fee)).eq(order.fee)) {
+    if (!new Decimal(providerFee(fee?.fee)).eq(order.fee)) {
       await this.db.collection('finance_orders').updateOne({ _id: order._id, status: 'reserved' },
         { $set: { status: 'review', reviewReason: 'fee_changed' } });
       return;
