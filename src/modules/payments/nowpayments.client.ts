@@ -59,7 +59,7 @@ export class NowPaymentsClient {
   verify(body: unknown, signature?: string) {
     return verifyIpn(body, signature, this.config.get<string>('NOWPAYMENTS_IPN_SECRET') ?? '');
   }
-  private async request(method: 'GET' | 'POST', path: string, data?: unknown, token?: string) {
+  private async request(method: 'GET' | 'POST', path: string, data?: unknown, token?: string, plainText = false) {
     const baseURL = this.config.get<string>('NOWPAYMENTS_BASE_URL');
     // Only the sandbox URL, or the live URL with NOWPAYMENTS_LIVE=true, may be contacted.
     if (!this.mode()) throw new ServiceUnavailableException('NOWPAYMENTS_MODE_MISCONFIGURED');
@@ -68,7 +68,11 @@ export class NowPaymentsClient {
     try {
       const response = await axios.request({ baseURL, url: path, method,
         ...(method === 'GET' ? { params: data } : { data }), timeout: 10000, maxRedirects: 0,
-        transformResponse: [(raw: string) => parseProviderJson(raw)],
+        // Some endpoints (payout/validate-address) answer 200 with a bare text body such as "OK".
+        transformResponse: [(raw: string) => {
+          if (!plainText) return parseProviderJson(raw);
+          try { return parseProviderJson(raw); } catch { return typeof raw === 'string' ? raw.trim() : raw; }
+        }],
         maxContentLength: 1024 * 1024, maxBodyLength: 64 * 1024,
         headers: { 'x-api-key': key, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       });
@@ -113,8 +117,13 @@ export class NowPaymentsClient {
     return value;
   }
   deposit(id: string) { return this.request('GET', `/payment/${encodeURIComponent(id)}`); }
-  validateAddress(currency: string, address: string) {
-    return this.request('POST', '/payout/validate-address', { currency, address });
+  /** Resolves when NOWPayments accepts the address (200 "OK"); an invalid address is a 400 NowPaymentsRejectedError. */
+  async validateAddress(currency: string, address: string) {
+    const result = await this.request('POST', '/payout/validate-address', { currency, address }, undefined, true);
+    if (result !== 'OK' && !(result && typeof result === 'object' && result.status !== false)) {
+      throw new ServiceUnavailableException('NOWPAYMENTS_REQUEST_UNRESOLVED');
+    }
+    return result;
   }
   payoutFee(currency: string, amount: string) { return this.request('GET', '/payout/fee', { currency, amount }); }
   balances() { return this.request('GET', '/balance'); }

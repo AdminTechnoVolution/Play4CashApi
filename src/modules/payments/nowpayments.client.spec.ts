@@ -47,6 +47,18 @@ describe('NOWPayments sandbox requests', () => {
     // The reason is internal: the exception body sent to clients stays generic.
     expect(error.getResponse()).toEqual({ message: 'NOWPAYMENTS_REJECTED', providerStatus: 400 });
   });
+  it('accepts the plain-text "OK" that payout/validate-address returns, but no other text', async () => {
+    // Run the real transformResponse against the raw body, as axios would.
+    const reply = (raw: string) => async (config: any) => ({ data: config.transformResponse.reduce((d: any, f: any) => f(d), raw) });
+    const request = jest.spyOn(axios, 'request');
+    const client = new NowPaymentsClient(new ConfigService(base));
+    request.mockImplementationOnce(reply('OK'));
+    await expect(client.validateAddress('usdttrc20', 'TAddr')).resolves.toBe('OK');
+    request.mockImplementationOnce(reply('<html>maintenance</html>'));
+    await expect(client.validateAddress('usdttrc20', 'TAddr')).rejects.toThrow('NOWPAYMENTS_REQUEST_UNRESOLVED');
+    request.mockImplementationOnce(reply('OK'));
+    await expect(client.payoutFee('usdttrc20', '10')).rejects.toThrow('NOWPAYMENTS_REQUEST_UNRESOLVED');
+  });
   it('asks for the minimum converted into the settlement wallet with fees on the merchant', async () => {
     const request = jest.spyOn(axios, 'request').mockResolvedValue({ data: { min_amount: 12.14829 } });
     await new NowPaymentsClient(new ConfigService(base)).minimum('usdtbsc');
