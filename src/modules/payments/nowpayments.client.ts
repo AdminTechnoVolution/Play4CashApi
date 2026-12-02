@@ -96,7 +96,10 @@ export class NowPaymentsClient {
       }
       // Axios errors contain request credentials. Never log/return the original error: keep only safe diagnostics.
       throw Object.assign(new ServiceUnavailableException('NOWPAYMENTS_REQUEST_UNRESOLVED'), { diagnostic:
-        `path=${path.split('?')[0]} http=${response?.status ?? 'none'}${axios.isAxiosError(error) && error.code ? ` code=${error.code}` : ''}` });
+        `path=${path.split('?')[0]} http=${response?.status ?? 'none'}${axios.isAxiosError(error) && error.code ? ` code=${error.code}` : ''}`
+          // The provider's own error text (response body, never the request) carries no credentials.
+          + (body && typeof body === 'object' ? ` providerCode=${providerText(body.code, 64) ?? '-'} providerMessage=${JSON.stringify(providerText(body.message, 300) ?? '')}`
+            : typeof body === 'string' ? ` providerBody=${JSON.stringify(providerText(body, 300) ?? '')}` : '') });
     }
   }
   merchantCoins() { return this.request('GET', '/merchant/coins'); }
