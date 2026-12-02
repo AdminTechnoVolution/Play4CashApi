@@ -292,7 +292,7 @@ export class PaymentsWorker {
         if (rejected) { this.logger.warn(`event=payout_provider_rejected id=${order._id} ${error.describe()}`); return; }
       }
       await this.db.collection('finance_orders').updateOne({ _id: order._id, status: 'submitting' }, { $set: { status: 'uncertain' } });
-      this.logger.error(`event=payout_requires_reconciliation id=${order._id}`);
+      this.logger.error(`event=payout_requires_reconciliation id=${order._id} ${describeError(error)}`);
     }
   }
 
