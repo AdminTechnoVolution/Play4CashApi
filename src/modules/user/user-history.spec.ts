@@ -27,11 +27,7 @@ function makeService(rooms: any[]): UserService {
   return new UserService(
     {} as any,
     roomModel as any,
-    {} as any,
     gameAuditReversalModel as any,
-    {} as any,
-    {} as any,
-    {} as any,
     {} as any,
     {} as any,
   );

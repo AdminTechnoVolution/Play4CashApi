@@ -16,10 +16,7 @@ import { ResponseInterceptor } from './common/interceptors/response.interceptor'
 import { AuthModule } from './modules/auth/auth.module';
 import { UserModule } from './modules/user/user.module';
 import { GameModule } from './modules/game/game.module';
-import { RechargeModule } from './modules/recharge/recharge.module';
 import { TxMessageModule } from './common/database/tx-message.module';
-import { WithdrawalModule } from './modules/withdrawal/withdrawal.module';
-import { WalletModule } from './modules/wallet/wallet.module';
 import { AppConfigModule } from './modules/app-config/app-config.module';
 import { WebsocketsModule } from './modules/websockets/websockets.module';
 import { RoomModule } from './modules/room/room.module';
@@ -45,9 +42,6 @@ import { AdminAuthModule } from './modules/admin-auth/admin-auth.module';
 // import { UserModule } from './modules/user/user.module';
 // import { GameModule } from './modules/game/game.module';
 // import { RoomModule } from './modules/room/room.module';
-// import { RechargeModule } from './modules/recharge/recharge.module';
-// import { WithdrawalModule } from './modules/withdrawal/withdrawal.module';
-// import { WalletModule } from './modules/wallet/wallet.module';
 // import { AppConfigModule } from './modules/app-config/app-config.module';
 
 @Module({
@@ -81,7 +75,6 @@ import { AdminAuthModule } from './modules/admin-auth/admin-auth.module';
     AdminAuthModule,
     UserModule,
     GameModule,
-    WalletModule,
     AppConfigModule,
     RoomModule,
     WebsocketsModule,

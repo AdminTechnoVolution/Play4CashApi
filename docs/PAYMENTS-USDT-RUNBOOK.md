@@ -1,6 +1,6 @@
 # USDT y comandos recuperables: operación en pruebas
 
-Esta entrega funciona exclusivamente con NOWPayments sandbox. La URL de producción está bloqueada en el adaptador y la política. Depósitos y retiros permanecen desactivados por defecto. No se ejecutaron transferencias reales. Todos los saldos previos se tratan como datos de prueba; no hay migración ni conciliación de Binance.
+Esta entrega funciona exclusivamente con NOWPayments sandbox. La URL de producción está bloqueada en el adaptador y la política. Depósitos y retiros permanecen desactivados por defecto. No se ejecutaron transferencias reales. Todos los saldos previos se tratan como datos de prueba. NOWPayments es el único proveedor de pagos: la integración con Binance, las wallets propias de la plataforma y los flujos `/transactions/*` fueron retirados.
 
 ## Configuración mínima
 
@@ -40,7 +40,13 @@ Retiro: cotización de neto/comisión/total, código por correo con expiración 
 
 Si hay timeout después de solicitar al proveedor, conservar la reserva. No volver a crear el payout ni devolver dinero por timeout. Con ID conocido, el trabajador consulta y puede repetir la verificación del mismo batch. Sin ID inequívoco, queda `uncertain`: investigación manual y evidencia del proveedor obligatorias. La administración permite proponer un ID con MFA y motivo. El trabajador consulta al proveedor y exige `order_id` para depósitos o `unique_external_id` para payouts antes de vincularlo; dirección e importe coincidentes no bastan. Si el proveedor no devuelve la identidad interna, se rechaza la propuesta y la reserva continúa sin cambios. No editar estados directamente.
 
-Los ajustes administrativos usan `/admin/payments/adjustments`, MFA, motivo, cantidad decimal y clave idempotente. Transfieren entre `house:main` y saldo disponible; no generan fondos sin contrapartida. Tesorería y reversión antiguas quedan bloqueadas con FINANCE_V2. La pantalla administrativa permite estos ajustes y conserva la clave durante reintentos.
+Los ajustes administrativos usan `/admin/payments/adjustments`, MFA, motivo, cantidad decimal y clave idempotente. Transfieren entre `house:main` y saldo disponible; no generan fondos sin contrapartida. La pantalla administrativa permite estos ajustes y conserva la clave durante reintentos.
+
+## Tesorería y pasarela en administración
+
+`/treasury` lee el libro V2. `GET /admin/house-treasury/summary` devuelve el saldo de `house:main`, la obligación con jugadores (`user:*:available` + `user:*:withdrawals`), lo retenido en partidas y torneos (`escrow:*`), comisiones (`room:settle` / `tournament:settle`) y ajustes. El saldo esperado en NOWPayments es el negativo de `external:nowpayments`; con `refresh_provider=true` se consulta `/balance` del proveedor (suma de USDT en todas las redes, caché de 15 s) y se informa la diferencia. Sin ese parámetro solo se muestra la última auditoría del worker (`finance_reconciliations`). `GET /admin/house-treasury/movements` lista los diarios que tocan `house:main`. El libro anterior a V2 (`house_ledger`) queda en `GET /admin/house-treasury/ledger`, solo lectura.
+
+`GET /admin/payments/gateway` muestra modo (sandbox/live), interruptores, límite de depósito, redes habilitadas en la cuenta con mínimos y comisión estimada, y si la API tiene `NOWPAYMENTS_API_KEY` / `NOWPAYMENTS_IPN_SECRET` (solo presencia, nunca el valor). Las credenciales de payout viven en el worker y no se reportan aquí.
 
 Los diarios, órdenes y comandos no tienen TTL. Solo desafíos de verificación separados expiran por TTL. Aperturas de datos de prueba se registran una sola vez al primer movimiento. La cuenta externa de apertura permite esos saldos ficticios y no demuestra respaldo en el proveedor.
 

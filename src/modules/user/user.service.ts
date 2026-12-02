@@ -2,39 +2,27 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
-import * as bcrypt from 'bcryptjs';
 import { UserRepository } from './user.repository';
 import { BusinessException } from '../../common/exceptions/business.exception';
 import { winnerDisplayedPrize } from '../../common/utils/game-prize.util';
-import { WalletService } from '../wallet/wallet.service';
-import { EmailService } from '../../common/email/email.service';
-import { WalletChangePending, WalletChangePendingDocument } from './schemas/wallet-change-pending.schema';
 import { TtlCache } from '../../common/ttl-cache';
 import { logSlowEvent } from '../../common/perf-log.util';
 import { AppConfigService } from '../app-config/app-config.service';
 import { GameAuditReversal } from '../game-audit/schemas/game-audit.schema';
-import { OtpAttemptGuardService } from '../../common/otp-attempts/otp-attempt-guard.service';
 
 @Injectable()
 export class UserService {
   private readonly logger = new Logger(UserService.name);
   private readonly publicStatsCache = new TtlCache<{ registeredUsers: number }>();
   private readonly userHistoryCache = new TtlCache<any[]>();
-  /** After this many wrong codes against the same pending wallet change, the code is killed outright. */
-  private static readonly MAX_WALLET_CHANGE_ATTEMPTS = 5;
 
   constructor(
     private readonly userRepo: UserRepository,
     @InjectModel('Room') private readonly roomModel: Model<any>,
-    @InjectModel(WalletChangePending.name)
-    private readonly walletChangePendingModel: Model<WalletChangePendingDocument>,
     @InjectModel(GameAuditReversal.name)
     private readonly gameAuditReversalModel: Model<any>,
-    private readonly walletService: WalletService,
-    private readonly emailService: EmailService,
     private readonly appConfigService: AppConfigService,
     private readonly config: ConfigService,
-    private readonly otpAttemptGuard: OtpAttemptGuardService,
   ) {}
 
   invalidateHistory(userIds: string[]): void {
@@ -198,115 +186,6 @@ export class UserService {
   async verifyCode(email: string, verification_code: string): Promise<void> {
     // Stub: verifyCode flow not fully implemented in this migration
     throw new BusinessException('ERROR_VERIFICATIONCODE_RESPONSE', 400);
-  }
-
-  /**
-   * Sends an OTP to the user's email and stores the pending address server-side.
-   * The wallet is only persisted after successful `confirmWalletChangeWithOtp`.
-   */
-  async requestWalletChange(
-    userId: string,
-    coin: string,
-    network: string,
-    wallet: string,
-    expiryMins: number,
-    lang = 'en',
-  ): Promise<void> {
-    const trimmed = wallet?.trim() ?? '';
-    if (!trimmed) throw new BusinessException('wallet.required', 400);
-
-    const user = await this.userRepo.findById(userId);
-    if (!user) throw new BusinessException('ERROR_USER_NOTFOUND', 404);
-
-    const coinUpper = coin.toUpperCase();
-    const walletConfig = await this.walletService.findByCoinAndNetwork(coinUpper, network);
-    if (!walletConfig) throw new BusinessException('ERROR_WALLET_NOT_CONFIGURED', 400);
-
-    const verificationCode = Math.floor(100000 + Math.random() * 900000).toString();
-    const hashedCode = await bcrypt.hash(verificationCode, 10);
-    const verification_expires_at = new Date(Date.now() + expiryMins * 60 * 1000);
-
-    await this.walletChangePendingModel.findOneAndUpdate(
-      { user_id: new Types.ObjectId(userId) },
-      {
-        $set: {
-          user_id: new Types.ObjectId(userId),
-          coin: coinUpper,
-          network,
-          wallet: trimmed,
-          verification_code: hashedCode,
-          verification_expires_at,
-        },
-      },
-      { upsert: true, new: true },
-    );
-
-    await this.emailService.sendWalletChangeVerification(
-      user.email,
-      user.username,
-      verificationCode,
-      expiryMins,
-      lang,
-    );
-
-    this.logger.log(`Wallet change OTP requested for user ${userId}`);
-  }
-
-  /** Applies the pending wallet address after OTP verification. */
-  async confirmWalletChangeWithOtp(userId: string, verification_code: string): Promise<void> {
-    const pending = await this.walletChangePendingModel
-      .findOne({ user_id: new Types.ObjectId(userId) })
-      .lean();
-
-    if (!pending) {
-      throw new BusinessException('ERROR_WALLET_CHANGE_NONE_PENDING', 400);
-    }
-
-    const attemptScope = `wallet-change:${pending._id}`;
-    const isMatch = await bcrypt.compare(verification_code, pending.verification_code);
-    if (!isMatch) {
-      const attemptTtlMs = Math.max(1000, pending.verification_expires_at.getTime() - Date.now());
-      const exceeded = await this.otpAttemptGuard.registerFailure(
-        attemptScope,
-        UserService.MAX_WALLET_CHANGE_ATTEMPTS,
-        attemptTtlMs,
-      );
-      if (exceeded) {
-        // Kill the code outright — a stolen-session attacker can no longer brute-force
-        // it by rotating IPs past the (IP-scoped) route rate limiter. The user must
-        // re-request the wallet change to get a fresh code.
-        await this.walletChangePendingModel.deleteOne({ _id: pending._id });
-        await this.otpAttemptGuard.clear(attemptScope);
-        throw new BusinessException('ERROR_WALLET_CHANGE_LOCKED', 400);
-      }
-      throw new BusinessException('ERROR_WALLET_CHANGE_CODE_INVALID', 400);
-    }
-    await this.otpAttemptGuard.clear(attemptScope);
-
-    if (new Date() > pending.verification_expires_at) {
-      await this.walletChangePendingModel.deleteOne({ _id: pending._id });
-      throw new BusinessException('ERROR_WALLET_CHANGE_EXPIRED', 400);
-    }
-
-    const walletConfig = await this.walletService.findByCoinAndNetwork(
-      pending.coin,
-      pending.network,
-    );
-    if (!walletConfig) {
-      await this.walletChangePendingModel.deleteOne({ _id: pending._id });
-      throw new BusinessException('ERROR_WALLET_NOT_CONFIGURED', 400);
-    }
-
-    const updated = await this.userRepo.updateById(userId, {
-      wallet_address: {
-        coin: pending.coin,
-        network: pending.network,
-        wallet: pending.wallet,
-      },
-    });
-    if (!updated) throw new BusinessException('ERROR_USER_NOTFOUND', 404);
-
-    await this.walletChangePendingModel.deleteOne({ _id: pending._id });
   }
 
   async updateProfile(userId: string, update: { username?: string }): Promise<any> {

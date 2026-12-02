@@ -1,230 +1,189 @@
-import {
-  BadRequestException,
-  Injectable,
-  Logger,
-  NotFoundException,
-  OnModuleInit,
-} from '@nestjs/common';
-import { Cron } from '@nestjs/schedule';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import Decimal from 'decimal.js';
-import { Connection, Model, Types } from 'mongoose';
-import { getSpotAssetBalance } from '../../common/clients/binance.client';
-import { calculateWinnerSettlement } from '../../common/utils/game-prize.util';
-import { Room, RoomDocument, RoomStatus } from '../room/schemas/room.schema';
-import { User, UserDocument } from '../user/schemas/user.schema';
-import {
-  HouseLedger,
-  HouseLedgerDocument,
-  HouseLedgerType,
-} from './schemas/house-ledger.schema';
-import {
-  HouseWithdrawal,
-  HouseWithdrawalDocument,
-} from './schemas/house-withdrawal.schema';
-import {
-  HouseTreasuryConfig,
-  HouseTreasuryConfigDocument,
-} from './schemas/house-treasury-config.schema';
+import { Connection, Model } from 'mongoose';
+import { HouseLedger, HouseLedgerDocument } from './schemas/house-ledger.schema';
 import { nowPaymentsMode } from '../payments/nowpayments-mode';
+import { NowPaymentsClient } from '../payments/nowpayments.client';
+import { DEFAULT_USDT_NETWORKS } from '../payments/payments-policy.service';
 import {
-  CreateHouseAdjustmentDto,
-  CreateHouseWithdrawalDto,
   HouseLedgerQueryDto,
+  HouseMovementKind,
+  HouseMovementsQueryDto,
+  HouseSummaryQueryDto,
 } from './dtos/house-treasury.dto';
 
-const money = (value: Decimal.Value) => new Decimal(value).toDecimalPlaces(2).toNumber();
+const HOUSE = 'house:main';
+const fixed = (value: unknown) => new Decimal(String(value ?? 0)).toFixed(6);
 
+/** Operation id prefixes that post to house:main, and the movement kind each one represents. */
+const KIND_PATTERNS: Array<[HouseMovementKind, RegExp]> = [
+  ['room_fee', /^room:settle:/],
+  ['tournament_fee', /^tournament:settle:/],
+  ['adjustment', /^admin:adjustment:/],
+  ['audit_refund', /^game-audit-refund:/],
+];
+const COMMISSION_PREFIX = /^(room|tournament):settle:/;
+
+export function movementKind(operationId: string): HouseMovementKind {
+  return KIND_PATTERNS.find(([, pattern]) => pattern.test(operationId))?.[0] ?? 'other';
+}
+
+/** The room, tournament or user an operation refers to, read from its id or its postings. */
+export function movementReference(operationId: string, postings: Array<{ account: string }>): string | null {
+  const [, scope, id] = /^(room|tournament):settle:([a-f0-9]{24})$/.exec(operationId) ?? [];
+  if (scope && id) return id;
+  const audit = /^game-audit-refund:([a-f0-9]{24}):/.exec(operationId);
+  if (audit) return audit[1];
+  const user = postings.find(p => p.account.startsWith('user:'));
+  return user ? user.account.split(':')[1] : null;
+}
+
+/**
+ * Treasury over the double-entry ledger (finance_accounts / finance_journals). NOWPayments holds the funds,
+ * so the ledger's mirror of the provider (external:nowpayments) is compared against the provider's own balance.
+ */
 @Injectable()
-export class HouseTreasuryService implements OnModuleInit {
-  private readonly logger = new Logger(HouseTreasuryService.name);
-  private activatedAt?: Date;
+export class HouseTreasuryService {
+  private providerSnapshot?: { at: number; value: Record<string, unknown> };
 
   constructor(
     @InjectConnection() private readonly connection: Connection,
     @InjectModel(HouseLedger.name) private readonly ledgerModel: Model<HouseLedgerDocument>,
-    @InjectModel(HouseWithdrawal.name)
-    private readonly withdrawalModel: Model<HouseWithdrawalDocument>,
-    @InjectModel(HouseTreasuryConfig.name)
-    private readonly configModel: Model<HouseTreasuryConfigDocument>,
-    @InjectModel(Room.name) private readonly roomModel: Model<RoomDocument>,
-    @InjectModel(User.name) private readonly userModel: Model<UserDocument>,
+    private readonly provider: NowPaymentsClient,
   ) {}
 
-  async onModuleInit(): Promise<void> {
-    if (process.env.FINANCE_V2_ENABLED === 'true') return;
-    const config = await this.configModel.findOneAndUpdate(
-      { key: 'main' },
-      { $setOnInsert: { key: 'main', activated_at: new Date(), ledger_balance: 0 } },
-      { upsert: true, returnDocument: 'after' },
-    );
-    this.activatedAt = config.activated_at;
-    void this.reconcileCasualGameFees();
+  private async sumAccounts(pattern: RegExp): Promise<string> {
+    const [row] = await this.connection.collection('finance_accounts').aggregate<{ total: unknown }>([
+      { $match: { account: { $regex: pattern.source } } },
+      { $group: { _id: null, total: { $sum: { $toDecimal: '$balance' } } } },
+    ]).toArray();
+    return fixed(row?.total);
   }
 
-  async recordTournamentFee(tournamentId: Types.ObjectId, amount: number): Promise<void> {
-    if (process.env.FINANCE_V2_ENABLED === 'true') return;
-    const rounded = money(amount);
-    if (rounded <= 0) return;
-    await this.createLedgerEntry({
-      type: HouseLedgerType.TOURNAMENT_FEE,
-      amount: rounded,
-      idempotency_key: `house:tournament:${tournamentId}`,
-      tournament_id: tournamentId,
-      occurred_at: new Date(),
-      description: 'Comisión de torneo',
-    });
-  }
-
-  @Cron('*/30 * * * * *')
-  async reconcileCasualGameFees(): Promise<void> {
-    if (!this.activatedAt) return;
-    const rooms = await this.roomModel
-      .find({
-        source: { $ne: 'tournament' },
-        status: RoomStatus.FINISHED,
-        finished_at: { $gte: this.activatedAt },
-        winner: { $exists: true, $ne: null },
-        bet_amount: { $gt: 0 },
-        house_edge: { $gt: 0 },
-      })
-      .populate('game_id', 'socket_code')
-      .limit(500)
-      .lean();
-
-    for (const room of rooms) {
-      try {
-        const roomId = room._id as Types.ObjectId;
-        const settlement = calculateWinnerSettlement(
-          room.bet_amount,
-          room.house_edge,
-          room.players.length,
-        );
-        if (settlement.houseFee <= 0) continue;
-        const game = room.game_id as unknown as { socket_code?: string };
-        await this.createLedgerEntry({
-          type: HouseLedgerType.CASUAL_GAME_FEE,
-          amount: settlement.houseFee,
-          idempotency_key: `house:room:${roomId}`,
-          room_id: roomId,
-          game_code: game?.socket_code,
-          bet_amount: room.bet_amount,
-          house_edge: room.house_edge,
-          occurred_at: room.finished_at || new Date(),
-          description: 'Comisión de partida casual',
-          metadata: { player_count: room.players.length, winner_reason: room.winner_reason },
-        });
-      } catch (error) {
-        this.logger.warn(`No se pudo conciliar comisión de sala: ${(error as Error).message}`);
-      }
-    }
-  }
-
-  @Cron('15,45 * * * * *')
-  async reconcileTournamentFees(): Promise<void> {
-    if (!this.activatedAt) return;
-    const transactions = await this.connection
-      .collection('tournamenttransactions')
-      .find({
-        type: 'house_fee',
-        status: 'completed',
-        createdAt: { $gte: this.activatedAt },
-        amount: { $gt: 0 },
-      })
-      .limit(500)
-      .toArray();
-    for (const transaction of transactions) {
-      try {
-        await this.recordTournamentFee(
-          new Types.ObjectId(String(transaction.tournament_id)),
-          Number(transaction.amount),
-        );
-      } catch (error) {
-        this.logger.warn(`No se pudo conciliar comisión de torneo: ${(error as Error).message}`);
-      }
-    }
-  }
-
-  async getSummary(refreshBinance = false): Promise<Record<string, unknown>> {
-    if (process.env.FINANCE_V2_ENABLED === 'true') {
-      const account = await this.connection.collection('finance_accounts').findOne({ account: 'house:main' });
-      return { currency: 'USDT', house_balance: account?.balance?.toString() ?? '0.000000',
-        finance_v2: true, sandbox_only: nowPaymentsMode(key => process.env[key]) !== 'live', reconciliation_difference: null };
-    }
-    await this.reconcileCasualGameFees();
-    const [totals, users] = await Promise.all([
-      this.ledgerModel.aggregate([
-        {
-          $group: {
-            _id: null,
-            house_balance: { $sum: '$amount' },
-            commissions: {
-              $sum: {
-                $cond: [
-                  { $in: ['$type', [HouseLedgerType.CASUAL_GAME_FEE, HouseLedgerType.TOURNAMENT_FEE]] },
-                  '$amount',
-                  0,
-                ],
-              },
-            },
-            withdrawals: {
-              $sum: {
-                $cond: [{ $eq: ['$type', HouseLedgerType.HOUSE_WITHDRAWAL] }, { $abs: '$amount' }, 0],
-              },
-            },
-          },
-        },
-      ]),
-      this.userModel.aggregate([{ $group: { _id: null, liability: { $sum: '$balance' } } }]),
-    ]);
-
-    const houseBalance = money(totals[0]?.house_balance || 0);
-    const userLiability = money(users[0]?.liability || 0);
-    const expectedFunds = money(houseBalance + userLiability);
-    let binance: Record<string, unknown> = { available: false, refreshed: refreshBinance };
-    try {
-      const balance = await getSpotAssetBalance('USDT');
-      const free = money(balance.free);
-      binance = {
-        available: true,
-        asset: 'USDT',
-        free,
-        locked: money(balance.locked),
-        frozen: money(balance.frozen),
-        withdrawing: money(balance.withdrawing),
-        total: money(balance.total),
-        queried_at: new Date(),
-        refreshed: refreshBinance,
-      };
-      return {
-        currency: 'USDT',
-        activated_at: this.activatedAt,
-        user_liability: userLiability,
-        commissions: money(totals[0]?.commissions || 0),
-        withdrawals: money(totals[0]?.withdrawals || 0),
-        house_balance: houseBalance,
-        expected_funds: expectedFunds,
-        reconciliation_difference: money(free - expectedFunds),
-        users_fully_covered: free >= userLiability,
-        binance,
-      };
-    } catch (error) {
-      binance = { available: false, error: 'BINANCE_BALANCE_UNAVAILABLE', queried_at: new Date() };
-    }
+  private async houseFlows(from?: Date, to?: Date): Promise<{ commissions: string; adjustments: string }> {
+    const rows = await this.connection.collection('finance_journals').aggregate<{ _id: boolean; total: unknown }>([
+      { $match: { 'postings.account': HOUSE, ...this.dateRange(from, to) } },
+      { $unwind: '$postings' },
+      { $match: { 'postings.account': HOUSE } },
+      { $group: {
+        _id: { $regexMatch: { input: '$operationId', regex: COMMISSION_PREFIX.source } },
+        total: { $sum: { $toDecimal: '$postings.amount' } },
+      } },
+    ]).toArray();
     return {
-      currency: 'USDT',
-      activated_at: this.activatedAt,
-      user_liability: userLiability,
-      commissions: money(totals[0]?.commissions || 0),
-      withdrawals: money(totals[0]?.withdrawals || 0),
-      house_balance: houseBalance,
-      expected_funds: expectedFunds,
-      reconciliation_difference: null,
-      users_fully_covered: null,
-      binance,
+      commissions: fixed(rows.find(r => r._id === true)?.total),
+      adjustments: fixed(rows.find(r => r._id === false)?.total),
     };
   }
 
+  private dateRange(from?: Date, to?: Date) {
+    return from || to ? { createdAt: { ...(from ? { $gte: from } : {}), ...(to ? { $lte: to } : {}) } } : {};
+  }
+
+  /** Live provider balance. Cached for 15 s so repeated clicks do not hammer NOWPayments. */
+  private async providerBalance(): Promise<Record<string, unknown>> {
+    if (this.providerSnapshot && Date.now() - this.providerSnapshot.at < 15_000) return this.providerSnapshot.value;
+    let value: Record<string, unknown>;
+    try {
+      const balances = (await this.provider.balances()) as Record<string, { amount?: unknown; pendingAmount?: unknown }>;
+      if (!balances || typeof balances !== 'object' || Array.isArray(balances)) throw new Error('INVALID_BALANCE');
+      // The ledger holds one USDT balance; NOWPayments may hold it on any USDT network. A currency it does not
+      // list holds nothing, so an empty reply is a zero balance.
+      const usdt = new Set<string>(Object.values(DEFAULT_USDT_NETWORKS));
+      const rows = Object.entries(balances)
+        .filter(([currency, row]) => usdt.has(currency) && row?.amount !== undefined)
+        .map(([currency, row]) => ({ currency, amount: fixed(row.amount), pending: fixed(row.pendingAmount) }));
+      value = {
+        available: true,
+        amount: fixed(rows.reduce((sum, row) => sum.plus(row.amount), new Decimal(0))),
+        pending: fixed(rows.reduce((sum, row) => sum.plus(row.pending), new Decimal(0))),
+        by_currency: rows.filter(row => !new Decimal(row.amount).isZero() || !new Decimal(row.pending).isZero()),
+        queried_at: new Date(),
+      };
+    } catch {
+      value = { available: false, error: 'NOWPAYMENTS_BALANCE_UNAVAILABLE', queried_at: new Date() };
+    }
+    this.providerSnapshot = { at: Date.now(), value };
+    return value;
+  }
+
+  async getSummary(query: HouseSummaryQueryDto = {}): Promise<Record<string, unknown>> {
+    const accounts = this.connection.collection('finance_accounts');
+    const [house, providerAccount, userLiability, inPlay, allTime, period, lastAudit, unresolved] = await Promise.all([
+      accounts.findOne({ account: HOUSE }),
+      accounts.findOne({ account: 'external:nowpayments' }),
+      this.sumAccounts(/^user:[a-f0-9]{24}:(available|withdrawals)$/),
+      this.sumAccounts(/^escrow:/),
+      this.houseFlows(),
+      query.from || query.to ? this.houseFlows(query.from, query.to) : Promise.resolve(null),
+      this.connection.collection('finance_reconciliations').find({}).sort({ createdAt: -1 }).limit(1).next(),
+      this.connection.collection('finance_orders').countDocuments({ status: { $in: ['submitting', 'uncertain', 'verification_pending', 'processing'] } }),
+    ]);
+    // Deposits debit external:nowpayments and payouts credit it, so its negation is what NOWPayments should hold.
+    const expectedProvider = new Decimal(String(providerAccount?.balance ?? 0)).negated().toFixed(6);
+    const provider = query.refresh_provider ? await this.providerBalance() : null;
+    const difference = provider?.available
+      ? new Decimal(String(provider.amount)).minus(expectedProvider).toFixed(6)
+      : null;
+    return {
+      currency: 'USDT',
+      mode: nowPaymentsMode(key => process.env[key]),
+      house_balance: fixed(house?.balance),
+      user_liability: userLiability,
+      in_play: inPlay,
+      expected_provider: expectedProvider,
+      commissions: allTime.commissions,
+      adjustments: allTime.adjustments,
+      period: period ? { from: query.from ?? null, to: query.to ?? null, ...period } : null,
+      provider,
+      difference,
+      unresolved_operations: unresolved,
+      last_reconciliation: lastAudit ? {
+        created_at: lastAudit.createdAt,
+        balanced: lastAudit.balanced,
+        provider_difference: lastAudit.providerDifference ?? null,
+        unresolved: lastAudit.unresolved ?? 0,
+        account_mismatches: Array.isArray(lastAudit.accountMismatches) ? lastAudit.accountMismatches.length : 0,
+      } : null,
+    };
+  }
+
+  async movements(query: HouseMovementsQueryDto): Promise<Record<string, unknown>> {
+    const kindPattern = query.kind && query.kind !== 'other'
+      ? KIND_PATTERNS.find(([kind]) => kind === query.kind)![1].source
+      : null;
+    const filter: Record<string, unknown> = {
+      'postings.account': HOUSE,
+      ...this.dateRange(query.from, query.to),
+      ...(kindPattern ? { operationId: { $regex: kindPattern } } : {}),
+      ...(query.kind === 'other'
+        ? { operationId: { $not: new RegExp(KIND_PATTERNS.map(([, p]) => `(${p.source})`).join('|')) } }
+        : {}),
+    };
+    const page = query.page || 1;
+    const limit = query.limit || 25;
+    const journals = this.connection.collection('finance_journals');
+    const [rows, total] = await Promise.all([
+      journals.find(filter).sort({ createdAt: -1, _id: -1 }).skip((page - 1) * limit).limit(limit).toArray(),
+      journals.countDocuments(filter),
+    ]);
+    const items = rows.map(row => {
+      const postings = (row.postings ?? []).map((p: any) => ({ account: String(p.account), amount: fixed(p.amount) }));
+      return {
+        id: String(row._id),
+        operation_id: row.operationId,
+        kind: movementKind(row.operationId),
+        amount: postings.find((p: { account: string }) => p.account === HOUSE)?.amount ?? '0.000000',
+        reference: movementReference(row.operationId, postings),
+        created_at: row.createdAt,
+        postings,
+      };
+    });
+    return { items, total, page, limit, pages: Math.max(1, Math.ceil(total / limit)) };
+  }
+
+  /** Pre-V2 house ledger, read only. */
   async list(query: HouseLedgerQueryDto): Promise<Record<string, unknown>> {
     const filter: Record<string, unknown> = {};
     for (const key of ['type', 'game_code', 'room_id', 'tournament_id', 'administrator_id']) {
@@ -258,125 +217,5 @@ export class HouseTreasuryService implements OnModuleInit {
       .populate('administrator_id', 'username email');
     if (!item) throw new NotFoundException('Movimiento contable no encontrado');
     return item;
-  }
-
-  async createWithdrawal(
-    dto: CreateHouseWithdrawalDto,
-    administratorId: string,
-  ): Promise<HouseWithdrawalDocument> {
-    if (process.env.FINANCE_V2_ENABLED === 'true') throw new BadRequestException('LEGACY_TREASURY_DISABLED');
-    const existing = await this.withdrawalModel.findOne({ idempotency_key: dto.idempotency_key });
-    if (existing) return existing;
-    const session = await this.connection.startSession();
-    let created!: HouseWithdrawalDocument;
-    try {
-      await session.withTransaction(async () => {
-        const amount = money(dto.amount);
-        const reserved = await this.configModel.findOneAndUpdate(
-          { key: 'main', ledger_balance: { $gte: amount } },
-          { $inc: { ledger_balance: -amount } },
-          { session, returnDocument: 'after' },
-        );
-        if (!reserved) {
-          throw new BadRequestException('El retiro excede el saldo disponible de la casa');
-        }
-        [created] = await this.withdrawalModel.create(
-          [{ ...dto, amount, administrator_id: new Types.ObjectId(administratorId) }],
-          { session },
-        );
-        await this.ledgerModel.create(
-          [{
-            type: HouseLedgerType.HOUSE_WITHDRAWAL,
-            amount: -amount,
-            currency: 'USDT',
-            idempotency_key: `ledger:${dto.idempotency_key}`,
-            withdrawal_id: created._id,
-            administrator_id: new Types.ObjectId(administratorId),
-            occurred_at: dto.occurred_at,
-            description: dto.purpose,
-            metadata: {
-              category: dto.category,
-              destination: dto.destination,
-              external_reference: dto.external_reference,
-              notes: dto.notes,
-            },
-          }],
-          { session },
-        );
-      });
-      return created;
-    } finally {
-      await session.endSession();
-    }
-  }
-
-  async createAdjustment(
-    dto: CreateHouseAdjustmentDto,
-    administratorId: string,
-  ): Promise<HouseLedgerDocument> {
-    if (process.env.FINANCE_V2_ENABLED === 'true') throw new BadRequestException('USE_MFA_LEDGER_ADJUSTMENT');
-    const existing = await this.ledgerModel.findOne({ idempotency_key: dto.idempotency_key });
-    if (existing) return existing;
-    const original = await this.ledgerModel.findById(dto.correction_of);
-    if (!original) throw new NotFoundException('Movimiento original no encontrado');
-    const signedAmount = money(dto.direction === 'credit' ? dto.amount : -dto.amount);
-    return this.createLedgerEntry({
-      type: dto.direction === 'credit'
-        ? HouseLedgerType.ADJUSTMENT_CREDIT
-        : HouseLedgerType.ADJUSTMENT_DEBIT,
-      amount: signedAmount,
-      idempotency_key: dto.idempotency_key,
-      correction_of: original._id as Types.ObjectId,
-      administrator_id: new Types.ObjectId(administratorId),
-      occurred_at: dto.occurred_at,
-      description: dto.reason,
-    });
-  }
-
-  private async createLedgerEntry(
-    entry: Partial<HouseLedger> & Pick<HouseLedger, 'type' | 'amount' | 'idempotency_key' | 'occurred_at'>,
-  ): Promise<HouseLedgerDocument> {
-    const existing = await this.ledgerModel.findOne({ idempotency_key: entry.idempotency_key });
-    if (existing) return existing;
-    const session = await this.connection.startSession();
-    try {
-      let created!: HouseLedgerDocument;
-      await session.withTransaction(async () => {
-        const prior = await this.ledgerModel
-          .findOne({ idempotency_key: entry.idempotency_key })
-          .session(session);
-        if (prior) {
-          created = prior;
-          return;
-        }
-        if (entry.amount < 0) {
-          const debited = await this.configModel.findOneAndUpdate(
-            { key: 'main', ledger_balance: { $gte: Math.abs(entry.amount) } },
-            { $inc: { ledger_balance: entry.amount } },
-            { session, returnDocument: 'after' },
-          );
-          if (!debited) throw new BadRequestException('El ajuste excede el saldo disponible de la casa');
-        } else {
-          await this.configModel.updateOne(
-            { key: 'main' },
-            { $inc: { ledger_balance: entry.amount } },
-            { session },
-          );
-        }
-        [created] = await this.ledgerModel.create(
-          [{ ...entry, currency: 'USDT' }],
-          { session },
-        );
-      });
-      return created;
-    } catch (error: any) {
-      if (error?.code === 11000) {
-        const duplicate = await this.ledgerModel.findOne({ idempotency_key: entry.idempotency_key });
-        if (duplicate) return duplicate;
-      }
-      throw error;
-    } finally {
-      await session.endSession();
-    }
   }
 }

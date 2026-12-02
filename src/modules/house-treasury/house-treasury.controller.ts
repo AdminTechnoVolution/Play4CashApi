@@ -1,13 +1,7 @@
-import { Body, Controller, Get, Param, Post, Query, UseGuards } from '@nestjs/common';
-import { CurrentUser } from '../../common/decorators/current-user.decorator';
-import type { JwtPayload } from '../../common/decorators/current-user.decorator';
+import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
 import { AdminRoute } from '../../common/decorators/admin-route.decorator';
 import { AdminAuthGuard } from '../admin-auth/admin-auth.guard';
-import {
-  CreateHouseAdjustmentDto,
-  CreateHouseWithdrawalDto,
-  HouseLedgerQueryDto,
-} from './dtos/house-treasury.dto';
+import { HouseLedgerQueryDto, HouseMovementsQueryDto, HouseSummaryQueryDto } from './dtos/house-treasury.dto';
 import { HouseTreasuryService } from './house-treasury.service';
 
 @Controller('admin/house-treasury')
@@ -17,10 +11,17 @@ export class HouseTreasuryController {
   constructor(private readonly treasury: HouseTreasuryService) {}
 
   @Get('summary')
-  summary(@Query('refresh_binance') refresh?: string) {
-    return this.treasury.getSummary(refresh === 'true');
+  summary(@Query() query: HouseSummaryQueryDto) {
+    return this.treasury.getSummary(query);
   }
 
+  /** V2 ledger movements of the house account (fees, adjustments, audit refunds). */
+  @Get('movements')
+  movements(@Query() query: HouseMovementsQueryDto) {
+    return this.treasury.movements(query);
+  }
+
+  /** Pre-V2 house ledger, read only. */
   @Get('ledger')
   list(@Query() query: HouseLedgerQueryDto) {
     return this.treasury.list(query);
@@ -29,21 +30,5 @@ export class HouseTreasuryController {
   @Get('ledger/:id')
   detail(@Param('id') id: string) {
     return this.treasury.getById(id);
-  }
-
-  @Post('withdrawals')
-  withdrawal(
-    @Body() dto: CreateHouseWithdrawalDto,
-    @CurrentUser() user: JwtPayload,
-  ) {
-    return this.treasury.createWithdrawal(dto, user.id);
-  }
-
-  @Post('adjustments')
-  adjustment(
-    @Body() dto: CreateHouseAdjustmentDto,
-    @CurrentUser() user: JwtPayload,
-  ) {
-    return this.treasury.createAdjustment(dto, user.id);
   }
 }

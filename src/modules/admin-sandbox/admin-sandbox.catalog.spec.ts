@@ -10,10 +10,10 @@ import { GameAdminController } from '../game/game-admin.controller';
 import { GreetingAdminController } from '../greeting/greeting-admin.controller';
 import { HouseTreasuryController } from '../house-treasury/house-treasury.controller';
 import { PaymentsDashboardController } from '../payments/payments-dashboard.controller';
+import { PaymentsAdminController } from '../payments/payments-admin.controller';
 import { RoomAdminController } from '../room/room-admin.controller';
 import { TournamentAdminController } from '../tournament/controllers/tournament-admin.controller';
 import { UserAdminController } from '../user/user-admin.controller';
-import { WalletAdminController } from '../wallet/wallet-admin.controller';
 
 const controllers = [
   AdminHealthController,
@@ -25,10 +25,10 @@ const controllers = [
   GreetingAdminController,
   HouseTreasuryController,
   PaymentsDashboardController,
+  PaymentsAdminController,
   RoomAdminController,
   TournamentAdminController,
   UserAdminController,
-  WalletAdminController,
 ];
 
 function joinRoute(controllerPath: string, methodPath: string): string {

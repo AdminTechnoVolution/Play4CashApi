@@ -350,10 +350,13 @@ export class PaymentsWorker {
     catch { providerBalances = { unavailable: true }; }
     const providerAccount = await this.db.collection('finance_accounts').findOne({ account: 'external:nowpayments' });
     const expectedProvider = new Decimal(providerAccount?.balance?.toString() ?? '0').negated();
-    const currencies = Object.values(JSON.parse('{}')) as string[];
+    // The ledger holds one USDT balance; the provider may hold it on any USDT network.
+    const currencies = Object.values(DEFAULT_USDT_NETWORKS);
     let providerAmount = new Decimal(0);
     let providerUsable = false;
-    if (providerBalances && typeof providerBalances === 'object' && !(providerBalances as any).unavailable) {
+    if (providerBalances && typeof providerBalances === 'object' && !Array.isArray(providerBalances) && !(providerBalances as any).unavailable) {
+      // A currency NOWPayments does not list holds nothing, so a valid reply without USDT is a zero balance.
+      providerUsable = true;
       for (const currency of currencies) {
         const balance = (providerBalances as any)[currency];
         if (balance?.amount !== undefined) { providerAmount = providerAmount.plus(String(balance.amount)); providerUsable = true; }

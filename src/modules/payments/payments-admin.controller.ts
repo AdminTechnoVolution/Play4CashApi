@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Headers, Param, Post, UseGuards, ConflictException } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Param, Post, UseGuards, ConflictException, Optional } from '@nestjs/common';
 import { IsIn, IsMongoId, IsString, Length, Matches } from 'class-validator';
 import { InjectConnection } from '@nestjs/mongoose';
 import { ConfigService } from '@nestjs/config';
@@ -16,9 +16,10 @@ import type { ClientSession } from 'mongoose';
 import { consumeFinancialMfa } from './financial-mfa';
 import { commandMetrics } from '../../common/reliable-commands/metrics';
 import { commandQueueDepth } from '../../common/reliable-commands/reliable-commands';
-import { idempotencyKey } from './payments.service';
+import { idempotencyKey, PaymentsService } from './payments.service';
 import { assertWithdrawalAuthorization } from './withdrawal-authorization';
 import { nowPaymentsMode } from './nowpayments-mode';
+import { PaymentsPolicy, SETTLEMENT_CURRENCY, WITHDRAWAL_NETWORKS } from './payments-policy.service';
 class Params { @IsMongoId() id: string; }
 class Decision {
   @IsIn(['approve', 'reject']) decision: 'approve' | 'reject';
@@ -41,7 +42,41 @@ class ReconciliationRequest {
 @UseGuards(AdminAuthGuard)
 @Controller('admin/payments')
 export class PaymentsAdminController {
-  constructor(@InjectConnection() private readonly db: Connection, private readonly config: ConfigService, private readonly ledger: LedgerService) {}
+  constructor(@InjectConnection() private readonly db: Connection, private readonly config: ConfigService, private readonly ledger: LedgerService,
+    @Optional() private readonly payments?: PaymentsService, @Optional() private readonly policy?: PaymentsPolicy) {}
+  /**
+   * NOWPayments set-up as the API sees it. Secrets are reported only as present or missing. Payout credentials
+   * live on the payments worker, so they are not visible here.
+   */
+  @Get('gateway') async gateway() {
+    const policy = this.policy!;
+    const [networks, lastAudit] = await Promise.all([
+      this.payments!.networkOptions().then(rows => ({ rows, error: null as string | null }))
+        .catch(() => ({ rows: [], error: 'NOWPAYMENTS_UNAVAILABLE' })),
+      this.db.collection('finance_reconciliations').find({}).sort({ createdAt: -1 }).limit(1).next(),
+    ]);
+    let depositLimit24h: string | null = null;
+    try { depositLimit24h = policy.depositLimit24h(); } catch { depositLimit24h = null; }
+    return {
+      provider: 'NOWPayments',
+      mode: policy.mode(),
+      base_url: this.config.get<string>('NOWPAYMENTS_BASE_URL') ?? null,
+      finance_v2: this.config.get('FINANCE_V2_ENABLED') === 'true',
+      deposits_enabled: this.config.get('PAYMENTS_DEPOSITS_ENABLED') === 'true',
+      withdrawals_enabled: this.config.get('PAYMENTS_WITHDRAWALS_ENABLED') === 'true',
+      deposit_limit_24h: depositLimit24h,
+      settlement_currency: SETTLEMENT_CURRENCY,
+      withdrawal_networks: [...WITHDRAWAL_NETWORKS],
+      networks: networks.rows,
+      networks_error: networks.error,
+      credentials: {
+        api_key: !!this.config.get('NOWPAYMENTS_API_KEY'),
+        ipn_secret: !!this.config.get('NOWPAYMENTS_IPN_SECRET'),
+      },
+      last_audit: lastAudit ? { created_at: lastAudit.createdAt, balanced: lastAudit.balanced,
+        provider_difference: lastAudit.providerDifference ?? null, unresolved: lastAudit.unresolved ?? 0 } : null,
+    };
+  }
   @Get('review') async list() {
     return this.db.collection('finance_orders').find({ status: { $in: ['review', 'uncertain', 'verification_delivery_failed'] } })
       .sort({ createdAt: 1 }).limit(100).toArray();

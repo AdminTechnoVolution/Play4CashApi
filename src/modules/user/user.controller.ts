@@ -10,12 +10,6 @@ import { RateLimit } from '../../common/rate-limit/rate-limit.decorator';
 import { IsEmail, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
-class RegisterWalletDto {
-  @ApiProperty() @IsString() coin: string;
-  @ApiProperty() @IsString() network: string;
-  @ApiProperty() @IsString() wallet: string;
-}
-
 class UpdateProfileDto {
   @ApiProperty({ required: false }) @IsOptional() @IsString() @MinLength(3) @MaxLength(20) username?: string;
 }
@@ -29,14 +23,6 @@ class RegisterUserDto {
 class VerifyCodeDto {
   @ApiProperty() @IsEmail() email: string;
   @ApiProperty() @IsString() verification_code: string;
-}
-
-class ConfirmWalletOtpDto {
-  @ApiProperty()
-  @IsString()
-  @MinLength(4)
-  @MaxLength(12)
-  verification_code: string;
 }
 
 class PushSubscriptionDto {
@@ -93,44 +79,6 @@ export class UserController {
   @ApiOperation({ summary: 'Register a new user account' })
   register(@Body() dto: RegisterUserDto) {
     return this.userService.registerUser(dto.email, dto.username, dto.referred_by);
-  }
-
-  // POST /api/user/request-wallet-change
-  @RateLimit({ limit: 15, ttlMs: 900_000 })
-  @Post('request-wallet-change')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Request wallet update (sends OTP to email)' })
-  async requestWalletChange(
-    @CurrentUser() user: JwtPayload,
-    @Body() dto: RegisterWalletDto,
-    @Headers('accept-language') lang: string,
-  ) {
-    const expiryMins = this.config.get<number>('withdrawal.verificationExpiryMinutes') || 30;
-    await this.userService.requestWalletChange(
-      user.id,
-      dto.coin,
-      dto.network,
-      dto.wallet,
-      expiryMins,
-      lang || 'en',
-    );
-    const message = this.i18n.translate('SUCCESS_WALLET_CHANGE_OTP_SENT', lang);
-    return { success: true, messages: [message], data: null };
-  }
-
-  // POST /api/user/confirm-wallet-change
-  @RateLimit({ limit: 20, ttlMs: 900_000 })
-  @Post('confirm-wallet-change')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Confirm wallet update with email verification code' })
-  async confirmWalletChange(
-    @CurrentUser() user: JwtPayload,
-    @Body() dto: ConfirmWalletOtpDto,
-    @Headers('accept-language') lang: string,
-  ) {
-    await this.userService.confirmWalletChangeWithOtp(user.id, dto.verification_code);
-    const message = this.i18n.translate('SUCCESS_WALLET_CHANGE_CONFIRMED', lang);
-    return { success: true, messages: [message], data: null };
   }
 
   // POST /api/user/verify-code  (public)

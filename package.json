@@ -23,7 +23,6 @@
     "test:game-sockets": "node scripts/test-game-sockets.cjs"
   },
   "dependencies": {
-    "@binance/connector": "^3.6.1",
     "@nestjs/common": "^11.0.1",
     "@nestjs/config": "^4.0.3",
     "@nestjs/core": "^11.0.1",

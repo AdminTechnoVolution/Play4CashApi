@@ -11,5 +11,5 @@ import { PaymentsDashboardController } from './payments-dashboard.controller';
 @Global()
 @Module({ imports: [EmailModule, AdminAuthModule], controllers: [PaymentsController, PaymentsAdminController, PaymentsDashboardController],
   providers: [LedgerService, PaymentsService, PaymentsPolicy, NowPaymentsClient],
-  exports: [LedgerService], })
+  exports: [LedgerService, NowPaymentsClient, PaymentsService, PaymentsPolicy], })
 export class PaymentsModule {}
