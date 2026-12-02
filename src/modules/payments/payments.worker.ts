@@ -4,7 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import { InjectConnection } from '@nestjs/mongoose';
 import { Connection, Types } from 'mongoose';
 import Decimal from 'decimal.js';
-import { NowPaymentsClient, NowPaymentsRejectedError } from './nowpayments.client';
+import { NowPaymentsClient, NowPaymentsRejectedError, describeError } from './nowpayments.client';
 import { LedgerService } from './ledger.service';
 import { PaymentsService } from './payments.service';
 import { positiveMoney, providerFee } from './money';
@@ -51,7 +51,7 @@ export class PaymentsWorker {
         try {
           if (order.kind === 'deposit') await this.submitDeposit(order);
           else await this.submitWithdrawal(order);
-        } catch { this.logger.warn(`event=payment_queue_deferred id=${order._id}`); }
+        } catch (error) { this.logger.warn(`event=payment_queue_deferred id=${order._id} ${describeError(error)}`); }
       }
     } finally { this.draining = false; }
   }
@@ -145,7 +145,7 @@ export class PaymentsWorker {
               { $set: { status: 'uncertain', reviewReason: 'provider_result_unknown' } });
             this.logger.error(`event=payment_uncertain id=${order._id}`);
           }
-        } catch { this.logger.warn(`event=payment_reconcile_pending id=${order._id}`); }
+        } catch (error) { this.logger.warn(`event=payment_reconcile_pending id=${order._id} ${describeError(error)}`); }
         finally { await this.db.collection('finance_orders').updateOne({ _id: order._id }, { $set: { checkedAt: new Date() } }); }
       }
     } finally { this.running = false; }

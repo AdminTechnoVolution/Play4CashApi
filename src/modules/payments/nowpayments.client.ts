@@ -26,6 +26,14 @@ function providerText(value: unknown, max: number): string | null {
 }
 
 /** Only an explicit negative provider response proves rejection; transport errors remain uncertain. */
+/** One-line, credential-free description of a worker failure for logs. */
+export function describeError(error: unknown): string {
+  if (error instanceof NowPaymentsRejectedError) return `error=NOWPAYMENTS_REJECTED ${error.describe()}`;
+  const message = providerText(error instanceof Error ? error.message : String(error), 200) ?? 'unknown';
+  const diagnostic = (error as any)?.diagnostic;
+  return `error=${JSON.stringify(message)}${typeof diagnostic === 'string' ? ` ${diagnostic}` : ''}`;
+}
+
 export class NowPaymentsRejectedError extends ServiceUnavailableException {
   constructor(readonly providerStatus: number, readonly providerCode: string | null = null, readonly providerMessage: string | null = null) {
     super({ message: 'NOWPAYMENTS_REJECTED', providerStatus });
@@ -86,8 +94,9 @@ export class NowPaymentsClient {
         && (!Array.isArray(body.withdrawals) || body.withdrawals.length === 0)) {
         throw new NowPaymentsRejectedError(response!.status, providerText(body.code, 64), providerText(body.message, 300));
       }
-      // Axios errors contain request credentials. Never log/return the original error.
-      throw new ServiceUnavailableException('NOWPAYMENTS_REQUEST_UNRESOLVED');
+      // Axios errors contain request credentials. Never log/return the original error: keep only safe diagnostics.
+      throw Object.assign(new ServiceUnavailableException('NOWPAYMENTS_REQUEST_UNRESOLVED'), { diagnostic:
+        `path=${path.split('?')[0]} http=${response?.status ?? 'none'}${axios.isAxiosError(error) && error.code ? ` code=${error.code}` : ''}` });
     }
   }
   merchantCoins() { return this.request('GET', '/merchant/coins'); }
