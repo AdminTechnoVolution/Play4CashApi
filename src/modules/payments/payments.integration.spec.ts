@@ -118,16 +118,22 @@ suite('MongoDB financial transactions and restart recovery', () => {
     ]);
     provider.merchantCoins.mockResolvedValueOnce({ selectedCurrencies: ['USDTTRC20', 'USDTBSC', 'USDTSOL'] });
     expect(await payments.networkOptions()).toEqual([
-      { network: 'TRC20', currency: 'usdttrc20', asset: 'USDT', withdrawable: true, minDeposit: '1.05', depositFee: { fixed: '5.511000', rate: '0.005' } },
-      { network: 'BEP20', currency: 'usdtbsc', asset: 'USDT', withdrawable: false, minDeposit: '1.05', depositFee: { fixed: '0.500000', rate: '0.005' } },
-      { network: 'SOLANA', currency: 'usdtsol', asset: 'USDT', withdrawable: false, minDeposit: '1.05' },
+      { network: 'TRC20', currency: 'usdttrc20', asset: 'USDT', depositable: true, withdrawable: false, minDeposit: '1.05', depositFee: { fixed: '5.511000', rate: '0.005' } },
+      { network: 'BEP20', currency: 'usdtbsc', asset: 'USDT', depositable: true, withdrawable: false, minDeposit: '1.05', depositFee: { fixed: '0.500000', rate: '0.005' } },
+      { network: 'SOLANA', currency: 'usdtsol', asset: 'USDT', depositable: true, withdrawable: false, minDeposit: '1.05' },
+      // Payouts leave from the Polygon payout wallet even though players do not deposit with it.
+      { network: 'POLYGON', currency: 'usdtmatic', asset: 'USDT', depositable: false, withdrawable: true },
     ]);
   });
-  it('quotes withdrawals only on TRC20, before contacting the provider', async () => {
-    await expect(payments.quote(userId, 'BEP20', '0xFixtureAddress000000000000000000000000', '10')).rejects.toThrow('WITHDRAWAL_NETWORK_UNAVAILABLE');
+  it('quotes withdrawals only on Polygon, before contacting the provider', async () => {
+    for (const network of ['BEP20', 'TRC20']) {
+      await expect(payments.quote(userId, network, '0xFixtureAddress000000000000000000000000', '10')).rejects.toThrow('WITHDRAWAL_NETWORK_UNAVAILABLE');
+    }
     expect(provider.validateAddress).not.toHaveBeenCalled();
     expect(provider.payoutFee).not.toHaveBeenCalled();
-    expect(await payments.quote(userId, 'TRC20', 'TFixtureAddress0000000000000000000', '10')).toMatchObject({ network: 'TRC20', net: '10.000000' });
+    expect(await payments.quote(userId, 'POLYGON', '0xFixtureAddress000000000000000000000000', '10'))
+      .toMatchObject({ network: 'POLYGON', net: '10.000000' });
+    expect(provider.validateAddress).toHaveBeenCalledWith('usdtmatic', '0xFixtureAddress000000000000000000000000');
   });
   it('records a provider-rejected deposit without credit or resend', async () => {
     const order = { _id: new Types.ObjectId(), userId, kind: 'deposit', key: randomUUID(), amount: '10.000000', currency: 'usdttrc20', status: 'created' };
@@ -226,7 +232,8 @@ suite('MongoDB financial transactions and restart recovery', () => {
     expect((await service.deposit(userId, 'minimum-deposit-key-02', 'TRC20', '12.04')).status).toBe('created');
     // The minimum is cached briefly, so listing networks and creating deposits agree without extra provider calls.
     provider.merchantCoins.mockResolvedValueOnce({ selectedCurrencies: ['USDTTRC20'] });
-    expect(await service.networkOptions()).toEqual([expect.objectContaining({ network: 'TRC20', minDeposit: '12.04' })]);
+    expect(await service.networkOptions()).toEqual([expect.objectContaining({ network: 'TRC20', minDeposit: '12.04' }),
+      expect.objectContaining({ network: 'POLYGON', depositable: false })]);
     expect(provider.minimum).toHaveBeenCalledTimes(1);
   });
   it('applies the deposit limit configured in DEPOSIT_LIMIT_24H', async () => {

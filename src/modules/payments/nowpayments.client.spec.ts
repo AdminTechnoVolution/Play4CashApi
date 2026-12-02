@@ -63,7 +63,7 @@ describe('NOWPayments sandbox requests', () => {
     const request = jest.spyOn(axios, 'request').mockResolvedValue({ data: { min_amount: 12.14829 } });
     await new NowPaymentsClient(new ConfigService(base)).minimum('usdtbsc');
     expect(request).toHaveBeenCalledWith(expect.objectContaining({ method: 'GET', url: '/min-amount',
-      params: { currency_from: 'usdtbsc', currency_to: 'usdttrc20', is_fixed_rate: false, is_fee_paid_by_user: false } }));
+      params: { currency_from: 'usdtbsc', currency_to: 'usdtmatic', is_fixed_rate: false, is_fee_paid_by_user: false } }));
   });
 });
 

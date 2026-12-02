@@ -10,11 +10,13 @@ export const DEFAULT_USDT_NETWORKS = {
   TRC20: 'usdttrc20', ERC20: 'usdterc20', BEP20: 'usdtbsc',
   POLYGON: 'usdtmatic', ARBITRUM: 'usdtarb', TON: 'usdtton', SOLANA: 'usdtsol',
 };
-// NOWPayments settles every deposit into USDTTRC20, so provider liquidity only exists on TRC20. Payouts on other
-// networks would wait forever for a balance in their own currency.
-export const WITHDRAWAL_NETWORKS = new Set(['TRC20']);
-/** The merchant's outcome wallet: every deposit is converted into it. */
-export const SETTLEMENT_CURRENCY = 'usdttrc20';
+// NOWPayments settles every deposit into the merchant's payout wallet (USDT on Polygon), so provider liquidity only
+// exists there. Payouts on other networks would wait forever for a balance in their own currency. Polygon is also
+// far cheaper to send on than TRC20 (cents instead of several USDT per payout).
+// Changing this requires changing the payout wallet in the NOWPayments dashboard at the same time.
+export const WITHDRAWAL_NETWORKS = new Set(['POLYGON']);
+/** The merchant's outcome wallet: every deposit is converted into it, and every payout is paid from it. */
+export const SETTLEMENT_CURRENCY = 'usdtmatic';
 
 @Injectable()
 export class PaymentsPolicy {

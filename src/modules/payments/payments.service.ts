@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException, OnModuleInit, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, OnModuleInit, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import { ConfigService } from '@nestjs/config';
 import { ClientSession, Connection, Types } from 'mongoose';
@@ -87,8 +87,14 @@ export class PaymentsService implements OnModuleInit {
     const [rows, fees] = await Promise.all([this.networks(), this.depositFeeEstimates()]);
     // A network whose minimum is momentarily unavailable is still listed; deposit() re-checks it.
     const minimums = await Promise.all(rows.map(row => this.depositMinimum(row.currency).catch(() => null)));
-    return rows.map((row, index) => ({ ...row, withdrawable: WITHDRAWAL_NETWORKS.has(row.network),
+    const deposits = rows.map((row, index) => ({ ...row, depositable: true, withdrawable: WITHDRAWAL_NETWORKS.has(row.network),
       ...(minimums[index] ? { minDeposit: minimums[index] } : {}), ...(fees[row.network] ? { depositFee: fees[row.network] } : {}) }));
+    // Payout networks are listed even when players cannot pay with them, flagged as withdrawal-only.
+    const configured = this.policy.networks();
+    const payoutOnly = [...WITHDRAWAL_NETWORKS]
+      .filter(network => configured[network] && !rows.some(row => row.network === network))
+      .map(network => ({ network, currency: configured[network], asset: 'USDT', depositable: false, withdrawable: true }));
+    return [...deposits, ...payoutOnly];
   }
   /**
    * NOWPayments converts every deposit into the settlement wallet and refuses payments below that conversion's
@@ -120,6 +126,15 @@ export class PaymentsService implements OnModuleInit {
     }
     return Object.fromEntries(Object.entries(samples).map(([network, list]) =>
       [network, { fixed: median(list).toDecimalPlaces(6, Decimal.ROUND_UP).toFixed(6), rate: DEPOSIT_SERVICE_RATE }]));
+  }
+  /**
+   * Currency a payout is sent in. Payouts come from the payout wallet balance, not from what players may pay with,
+   * so this does not depend on the merchant's accepted deposit coins.
+   */
+  withdrawalCurrency(network: string): string {
+    const currency = WITHDRAWAL_NETWORKS.has(network) ? this.policy.networks()[network] : undefined;
+    if (!currency) throw new BadRequestException('WITHDRAWAL_NETWORK_UNAVAILABLE');
+    return currency;
   }
   async currency(network: string): Promise<string> {
     const found = (await this.networks()).find(n => n.network === network);
@@ -215,13 +230,16 @@ export class PaymentsService implements OnModuleInit {
     this.policy.enabled('withdrawals');
     await this.policy.eligibility(userId);
     const net = positiveMoney(rawNet);
-    if (!WITHDRAWAL_NETWORKS.has(network)) throw new BadRequestException('WITHDRAWAL_NETWORK_UNAVAILABLE');
-    const currency = await this.currency(network);
+    const currency = this.withdrawalCurrency(network);
     try {
       await this.provider.validateAddress(currency, address);
     } catch (error) {
-      // An explicit provider rejection here means the address itself is not valid for this network.
-      if (error instanceof NowPaymentsRejectedError) throw new BadRequestException('INVALID_WITHDRAWAL_ADDRESS');
+      if (error instanceof NowPaymentsRejectedError) {
+        // The provider rejects the whole currency (e.g. USDTMATIC on the sandbox) with the same status as a bad
+        // address; tell them apart so the player is not told to fix an address that is fine.
+        if (/not supported/i.test(error.providerMessage ?? '')) throw new ServiceUnavailableException('PAYOUT_CURRENCY_UNSUPPORTED');
+        throw new BadRequestException('INVALID_WITHDRAWAL_ADDRESS');
+      }
       throw error;
     }
     const result = await this.provider.payoutFee(currency, net);
@@ -239,8 +257,7 @@ export class PaymentsService implements OnModuleInit {
   async withdrawalEstimate(userId: string, network: string, rawNet?: string) {
     this.policy.enabled('withdrawals');
     await this.policy.eligibility(userId);
-    if (!WITHDRAWAL_NETWORKS.has(network)) throw new BadRequestException('WITHDRAWAL_NETWORK_UNAVAILABLE');
-    const currency = await this.currency(network);
+    const currency = this.withdrawalCurrency(network);
     const { available } = await this.ledger.balances(userId);
     const fee = async (amount: string) => providerFee((await this.provider.payoutFee(currency, amount))?.fee);
     let requested: { net: string; fee: string; total: string; enough: boolean } | null = null;

@@ -15,7 +15,7 @@ import { settleGameRoom } from './game-finance';
 import { totp } from './totp';
 import { DEFAULT_USDT_NETWORKS } from './payments-policy.service';
 
-// NOWPayments settles every payment into the merchant's payout currency (e.g. USDTBSC deposits into USDTTRC20).
+// NOWPayments settles every payment into the merchant's payout currency (e.g. USDTBSC deposits into USDTMATIC).
 // The ledger holds one USDT balance, so any USDT network is an acceptable settlement; nothing else is ever credited.
 const USDT_SETTLEMENTS = new Set<string>(Object.values(DEFAULT_USDT_NETWORKS));
 

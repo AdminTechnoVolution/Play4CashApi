@@ -42,6 +42,12 @@ Si hay timeout después de solicitar al proveedor, conservar la reserva. No volv
 
 Los ajustes administrativos usan `/admin/payments/adjustments`, MFA, motivo, cantidad decimal y clave idempotente. Transfieren entre `house:main` y saldo disponible; no generan fondos sin contrapartida. La pantalla administrativa permite estos ajustes y conserva la clave durante reintentos.
 
+## Red de liquidación y retiros
+
+Los depósitos se convierten a la payout wallet de NOWPayments, configurada en **USDT Polygon (`usdtmatic`)**, y todos los retiros salen de ese saldo solo por la red Polygon (`SETTLEMENT_CURRENCY` y `WITHDRAWAL_NETWORKS` en `payments-policy.service.ts`). Polygon cuesta centavos por envío frente a ~4,7 USDT en TRC20. La red de retiro no depende de las monedas aceptadas para depositar: Polygon aparece en la PWA solo como red de retiro. Cambiar la red exige cambiar a la vez la payout wallet en el panel y estas constantes.
+
+**Limitación del sandbox:** el sandbox de NOWPayments no soporta `USDTMATIC` (no figura en `/full-currencies` y `/payout/validate-address` responde «Currency USDTMATIC is not supported»). Mientras se use el sandbox, los retiros responden `PAYOUT_CURRENCY_UNSUPPORTED` y la pasarela del administrador lo indica. Verificar en la cuenta live que `USDTMATIC` está disponible para payouts antes de activarla.
+
 ## Tesorería y pasarela en administración
 
 `/treasury` lee el libro V2. `GET /admin/house-treasury/summary` devuelve el saldo de `house:main`, la obligación con jugadores (`user:*:available` + `user:*:withdrawals`), lo retenido en partidas y torneos (`escrow:*`), comisiones (`room:settle` / `tournament:settle`) y ajustes. El saldo esperado en NOWPayments es el negativo de `external:nowpayments`; con `refresh_provider=true` se consulta `/balance` del proveedor (suma de USDT en todas las redes, caché de 15 s) y se informa la diferencia. Sin ese parámetro solo se muestra la última auditoría del worker (`finance_reconciliations`). `GET /admin/house-treasury/movements` lista los diarios que tocan `house:main`. El libro anterior a V2 (`house_ledger`) queda en `GET /admin/house-treasury/ledger`, solo lectura.
