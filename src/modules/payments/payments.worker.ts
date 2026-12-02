@@ -155,7 +155,10 @@ export class PaymentsWorker {
     const payment = await this.provider.deposit(providerId);
     if (String(payment.payment_id) !== providerId || payment.order_id !== String(order._id)
       || payment.pay_currency !== order.currency) throw new Error('PROVIDER_DEPOSIT_MISMATCH');
-    if (payment.payment_status !== 'finished') {
+    // A partial payment is credited for what actually settled: exchanges often deduct their withdrawal fee, and the
+    // provider has already converted those funds into the merchant balance. Without a settled amount it stays pending.
+    const settledPartial = payment.payment_status === 'partially_paid' && new Decimal(String(payment.outcome_amount ?? 0)).gt(0);
+    if (payment.payment_status !== 'finished' && !settledPartial) {
       if (!['waiting', 'confirming', 'confirmed', 'sending', 'partially_paid', 'expired', 'failed', 'refunded'].includes(payment.payment_status)) return;
       // A cancelled deposit stays cancelled while nothing arrives; any payment activity revives it.
       if (order.status === 'cancelled' && ['waiting', 'expired', 'failed'].includes(payment.payment_status)) return;
@@ -168,18 +171,22 @@ export class PaymentsWorker {
     await this.ledger.transaction(async session => {
       const current = await this.db.collection('finance_orders').findOne({ _id: order._id }, { session });
       if (!current) throw new Error('ORDER_NOT_FOUND');
-      if (current.status === 'confirmed') {
-        if (current.credited !== settled) throw new Error('SETTLED_AMOUNT_CHANGED');
-        return;
-      }
       if (current.status === 'review') return;
-      await this.ledger.post(`deposit:${order._id}`, [
-        { account: 'external:nowpayments', amount: new Decimal(settled).negated().toFixed(6) },
-        { account: `user:${order.userId}:available`, amount: settled },
+      const previous = current.status === 'confirmed' ? new Decimal(String(current.credited)) : new Decimal(0);
+      const delta = new Decimal(settled).minus(previous);
+      // The provider total only grows (a player completing a partial payment); a smaller total needs a human.
+      if (delta.isNegative()) throw new Error('SETTLED_AMOUNT_CHANGED');
+      if (delta.isZero()) return;
+      const amount = delta.toFixed(6);
+      // The first credit keeps its historical id; a later completion is a separate, idempotent journal.
+      await this.ledger.post(previous.isZero() ? `deposit:${order._id}` : `deposit:${order._id}:settled:${settled}`, [
+        { account: 'external:nowpayments', amount: delta.negated().toFixed(6) },
+        { account: `user:${order.userId}:available`, amount },
       ], session);
-      await this.db.collection('users').updateOne({ _id: new Types.ObjectId(order.userId) }, { $inc: { total_recharged: Types.Decimal128.fromString(settled) } }, { session });
+      await this.db.collection('users').updateOne({ _id: new Types.ObjectId(order.userId) }, { $inc: { total_recharged: Types.Decimal128.fromString(amount) } }, { session });
       await this.db.collection('finance_orders').updateOne({ _id: order._id }, { $set: {
-        providerId, status: 'confirmed', credited: settled, settledCurrency: String(payment.outcome_currency).toLowerCase(), confirmedAt: new Date(),
+        providerId, status: 'confirmed', credited: settled, settledCurrency: String(payment.outcome_currency).toLowerCase(),
+        confirmedAt: current.confirmedAt ?? new Date(), providerStatus: payment.payment_status,
         amountRelation: new Decimal(payment.actually_paid).cmp(payment.pay_amount),
       } }, { session });
     });

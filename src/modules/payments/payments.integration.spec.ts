@@ -157,6 +157,32 @@ suite('MongoDB financial transactions and restart recovery', () => {
     await expect(payments.cancelDeposit(userId, confirming.id)).rejects.toThrow('DEPOSIT_NOT_CANCELLABLE');
     await expect(payments.cancelDeposit(otherId, waiting.id)).rejects.toThrow('PAYMENT_NOT_FOUND');
   });
+  it('credits a partial payment for what settled, then only the difference if the player completes it', async () => {
+    const order = { _id: new Types.ObjectId(), userId, kind: 'deposit', key: randomUUID(), amount: '15.000000', currency: 'usdtmatic',
+      status: 'waiting', providerId: 'partial-1' };
+    await db.collection('finance_orders').insertOne(order);
+    const payment = { payment_id: 'partial-1', order_id: String(order._id), pay_currency: 'usdtmatic', pay_amount: '15', outcome_currency: 'usdttrc20' };
+    // Not yet converted: nothing to credit, the order only records the provider status.
+    provider.deposit.mockResolvedValueOnce({ ...payment, payment_status: 'partially_paid', actually_paid: '14.97' });
+    await worker.reconcileDeposit(order, 'partial-1');
+    expect(await db.collection('finance_orders').findOne({ _id: order._id })).toMatchObject({ status: 'partially_paid' });
+    expect(await ledger.balances(userId)).toMatchObject({ available: '0.000000' });
+    provider.deposit.mockResolvedValue({ ...payment, payment_status: 'partially_paid', actually_paid: '14.97', outcome_amount: '14.724351' });
+    await worker.reconcileDeposit(order, 'partial-1');
+    await worker.reconcileDeposit(order, 'partial-1');
+    expect(await db.collection('finance_orders').findOne({ _id: order._id })).toMatchObject({ status: 'confirmed', credited: '14.724351', amountRelation: -1 });
+    expect(await payments.get(userId, String(order._id))).toMatchObject({ status: 'confirmed', underpaid: true });
+    expect(await ledger.balances(userId)).toMatchObject({ available: '14.724351' });
+    provider.deposit.mockResolvedValue({ ...payment, payment_status: 'finished', actually_paid: '15', outcome_amount: '14.754' });
+    await worker.reconcileDeposit(order, 'partial-1');
+    await worker.reconcileDeposit(order, 'partial-1');
+    expect(await ledger.balances(userId)).toMatchObject({ available: '14.754000' });
+    expect(await payments.get(userId, String(order._id))).not.toHaveProperty('underpaid');
+    expect(await db.collection('finance_journals').countDocuments({ operationId: { $regex: `^deposit:${order._id}` } })).toBe(2);
+    provider.deposit.mockResolvedValue({ ...payment, payment_status: 'finished', actually_paid: '15', outcome_amount: '14' });
+    await expect(worker.reconcileDeposit(order, 'partial-1')).rejects.toThrow('SETTLED_AMOUNT_CHANGED');
+    provider.deposit.mockReset();
+  });
   it('still credits funds that reach a cancelled deposit address', async () => {
     const order = { _id: new Types.ObjectId(), userId, kind: 'deposit', key: randomUUID(), amount: '10.000000', currency: 'usdttrc20',
       status: 'cancelled', providerId: 'late-1', cancelledAt: new Date() };

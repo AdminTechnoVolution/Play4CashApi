@@ -130,7 +130,8 @@ export class PaymentsService implements OnModuleInit {
     return { id: String(order._id), kind: order.kind, asset: 'USDT', network: order.network,
       amount: order.amount, credited: order.credited, fee: order.fee, net: order.net, status: order.status,
       address: order.address, payAmount: order.payAmount, expectedCredit: order.expectedCredit, expiresAt: order.expiresAt,
-      createdAt: order.createdAt, reviewReason: order.reviewReason };
+      createdAt: order.createdAt, reviewReason: order.reviewReason,
+      ...(order.kind === 'deposit' && order.status === 'confirmed' && order.amountRelation < 0 ? { underpaid: true } : {}) };
   }
   async get(userId: string, id: string) {
     const order = await this.db.collection('finance_orders').findOne({ _id: new Types.ObjectId(id), userId });
