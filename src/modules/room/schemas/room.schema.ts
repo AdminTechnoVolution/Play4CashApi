@@ -66,6 +66,8 @@ export class Room {
   @Prop({ type: Types.ObjectId, ref: 'User' }) winner: Types.ObjectId;
   @Prop() winner_reason: string;
   @Prop() turn_start_time: Date;
+  /** Naval Battle: the only player allowed to fire. Set when the match starts, switched atomically on a miss/sink. */
+  @Prop({ type: Types.ObjectId, ref: 'User' }) current_shooter_id?: Types.ObjectId;
   @Prop() audit_evidence_version?: number;
   @Prop({ type: String, enum: ['casual', 'tournament'], default: 'casual' })
   source: string;

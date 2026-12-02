@@ -29,6 +29,7 @@ import {
   getGameResult,
   isCheck,
   isCastlingLegal,
+  isValidPromotion,
   COLORS,
   Board,
   GameState,
@@ -42,6 +43,31 @@ import {
 } from '../../../common/ws/waiting-room-sync.util';
 import { acquireGameStartLease, publishGameStarted, releaseGameStartLease } from '../../../common/ws/game-start-coordinator';
 import { recordGameAuditAction } from '../../../common/game-audit-evidence.util';
+
+/**
+ * Authoritative seat lookup: 1 (white) / 2 (black) from the game document's player ids,
+ * 0 when `playerId` is not a seated player (spectator, stranger, missing id).
+ * Never trust `socket.data.playerNum`: it is only set by `join`, and a client can skip `join`.
+ */
+export function resolveChessPlayerNum(
+  playerId: unknown,
+  game: { player1_id?: unknown; player2_id?: unknown } | null | undefined,
+): 0 | 1 | 2 {
+  if (!playerId || !game) return 0;
+  const pid = String(playerId);
+  if (game.player1_id && game.player1_id.toString() === pid) return 1;
+  if (game.player2_id && game.player2_id.toString() === pid) return 2;
+  return 0;
+}
+
+const toCoord = (v: any): any => (typeof v === 'string' && v.trim() !== '' ? Number(v) : v);
+const normalizeSquare = (sq: any): any =>
+  sq && typeof sq === 'object' ? { row: toCoord(sq.row), col: toCoord(sq.col) } : sq;
+
+const isBoardSquare = (sq: any): boolean =>
+  !!sq && typeof sq === 'object' &&
+  Number.isInteger(sq.row) && Number.isInteger(sq.col) &&
+  sq.row >= 0 && sq.row < 8 && sq.col >= 0 && sq.col < 8;
 
 // Timer map stored in-memory per pod (acceptable for single-instance deployments)
 const turnTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -485,15 +511,31 @@ export class ChessGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       to = { row: Number(payload.to_row), col: Number(payload.to_col) };
     }
 
-    const playerNum = client.data.playerNum || 1;
-    if (!room_id || !from || !to) {
+    from = normalizeSquare(from);
+    to = normalizeSquare(to);
+    if (!room_id || !Types.ObjectId.isValid(room_id) || !isBoardSquare(from) || !isBoardSquare(to)) {
       this.logger.warn(`[Chess] ❌ Invalid move payload (missing fields) | player=${client.data.player_id} | room_id=${room_id} | payload=${JSON.stringify(payload)} | socketRoom=${client.data.room_id}`);
+      return durableEmit(client, 'chess', { success: false, messages: [this.i18n.translate('ws.games.invalidMove', lang)] });
+    }
+
+    if (!isValidPromotion(promotion)) {
+      this.logger.warn(`[Chess] ❌ Invalid promotion | player=${client.data.player_id} | room=${room_id} | promotion=${JSON.stringify(promotion)}`);
       return durableEmit(client, 'chess', { success: false, messages: [this.i18n.translate('ws.games.invalidMove', lang)] });
     }
 
     const game = await this.chessGameModel.findOne({ room_id: new Types.ObjectId(room_id) });
     if (!game) return durableEmit(client, 'chess', { success: false, messages: [this.i18n.translate('ws.games.gameNotFound', lang)] });
+    // Seat is derived from the verified JWT player_id + game document on every command, never from
+    // socket state set by `join` (a client may skip join and would otherwise default to white).
+    const playerNum = resolveChessPlayerNum(client.data.player_id, game);
+    if (!playerNum) {
+      this.logger.warn(`[Chess] ❌ Move from non-seated player | player=${client.data.player_id} | room=${room_id}`);
+      return durableEmit(client, 'chess', { success: false, messages: [this.i18n.translate('ws.games.notInRoom', lang)] });
+    }
     if (game.current_player !== playerNum) return durableEmit(client, 'chess', { success: false, messages: [this.i18n.translate('ws.games.notYourTurn', lang)] });
+    // canPlay() lets legacy-protocol rooms through even when finished: never mutate the board of an ended match.
+    const activeRoom = await this.roomModel.exists({ _id: new Types.ObjectId(room_id), status: 'started' });
+    if (!activeRoom) return durableEmit(client, 'chess', { success: false, messages: [this.i18n.translate('ws.games.roomInactive', lang)] });
 
     const playerColor = playerNum === 1 ? COLORS.WHITE : COLORS.BLACK;
     const legalMoves = getLegalMoves(from.row, from.col, game.board, game.toObject() as any);
@@ -508,6 +550,7 @@ export class ChessGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       });
     }
     if (promotion) move.promotion = promotion;
+    else delete move.promotion;
 
     const { nextBoard, nextState } = applyMove(move, game.board, game.toObject() as any);
     const result = getGameResult(nextBoard, nextState);
@@ -528,7 +571,7 @@ export class ChessGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
     
     const limit = room.game_id?.turn_timer_seconds || 30;
     const sockets = await this.server.in(room_id).fetchSockets();
-    const opponent = sockets.find(s => (s as any).data.playerNum === game.current_player);
+    const opponent = sockets.find(s => !(s as any).data.isSpectator && resolveChessPlayerNum((s as any).data.player_id, game) === game.current_player);
     clearTimer(client.id);
     if (opponent) {
       this.startTimer(opponent as unknown as Socket, room_id, limit);
@@ -589,8 +632,8 @@ export class ChessGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
 
     for (const s of sockets) {
       const sLang = this.getLang(s as unknown as Socket);
-      const sPNum = (s as any).data.playerNum || 0;
       const sIsSpectator = (s as any).data.isSpectator || false;
+      const sPNum = sIsSpectator ? 0 : resolveChessPlayerNum((s as any).data.player_id, game);
       const isWinner = result.winner === sPNum;
       const isDraw = result.finished && !result.winner;
       
@@ -678,7 +721,7 @@ export class ChessGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
         const winnerUsername = await this.getCachedUsername(winnerId.toString());
         for (const s of sockets) {
           const sIsSpectator = (s as any).data.isSpectator || false;
-          const isWinnerFound = (s as any).data.playerNum === winnerNum;
+          const isWinnerFound = !sIsSpectator && resolveChessPlayerNum((s as any).data.player_id, game) === winnerNum;
           const sLang = this.getLang(s as unknown as Socket);
 
           durableEmit((s as unknown as Socket), 'chess', {

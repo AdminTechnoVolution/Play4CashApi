@@ -17,7 +17,7 @@ import { applyWsAuth } from '../../../common/guards/ws-auth.middleware';
 import { REDIS_CLIENT } from '../../../common/redis/redis.module';
 import { RoomsGateway } from '../rooms/rooms.gateway';
 import { DominoGame, DominoGameDocument } from './schemas/domino-game.schema';
-import { deal, getStartingPlayerIndex, getNextActivePlayerIndex, hasValidMoves, validateMove, getDominoGameResult } from './domino-game.logic';
+import { deal, getStartingPlayerIndex, getNextActivePlayerIndex, hasValidMoves, validateMove, getDominoGameResult, normalizeOpenEnds, isValidTilePayload, isValidSide, canPass, canDraw, Tile } from './domino-game.logic';
 import { I18nService } from '../../../common/i18n/i18n.service';
 import { calculateWinnerSettlement, winnerDisplayedPrize, winnerBalanceUpdate } from '../../../common/utils/game-prize.util';
 import {
@@ -492,10 +492,10 @@ export class DominoGateway implements OnGatewayInit, OnGatewayConnection, OnGate
   async handleMove(@ConnectedSocket() client: Socket, @MessageBody() payload: { room_id: string; tile: number[]; side: 'left' | 'right' }) {
     const lang = this.getLang(client);
     if (client.data.isSpectator) return durableEmit(client, 'domino', { success: false, messages: [this.i18n.translate('ws.games.spectatorActionDenied', lang)] });
-    const room_id = payload.room_id || client.data.room_id;
-    const { tile, side } = payload;
+    const room_id = payload?.room_id || client.data.room_id;
+    const { tile, side } = payload || ({} as any);
     const player_id = client.data.player_id;
-    if (!room_id || !tile || !side) {
+    if (!room_id || !isValidTilePayload(tile) || !isValidSide(side)) {
       this.logger.warn(`[Domino] ❌ Invalid move payload | player=${player_id} | payload=${JSON.stringify(payload)} | socketRoom=${client.data.room_id}`);
       return durableEmit(client, 'domino', { success: false, messages: [this.i18n.translate('ws.games.invalidMove', lang)] });
     }
@@ -505,7 +505,7 @@ export class DominoGateway implements OnGatewayInit, OnGatewayConnection, OnGate
       if (!game) throw new Error('Game not found');
       if (game.player_ids[game.current_player_index]?.toString() !== player_id) throw new Error('Not your turn');
 
-      const { valid, flippedTile } = validateMove(tile as [number, number], side, game.open_ends || {});
+      const { valid, flippedTile } = validateMove(tile as [number, number], side, normalizeOpenEnds(game.open_ends));
       if (!valid) {
         this.logger.warn(`[Domino] ❌ Invalid move (validation failed) | player=${player_id} | tile=${JSON.stringify(tile)} | side=${side} | open_ends=${JSON.stringify(game.open_ends)}`);
         durableEmit(client, 'domino', { success: false, messages: [this.i18n.translate('ws.games.invalidMove', lang)] });
@@ -626,8 +626,14 @@ export class DominoGateway implements OnGatewayInit, OnGatewayConnection, OnGate
       const game = await this.dominoModel.findOne({ room_id: new Types.ObjectId(room_id) });
       if (!game) throw new Error('Game not found');
       if (game.player_ids[game.current_player_index]?.toString() !== player_id) throw new Error('Not your turn');
-      if (game.boneyard.length === 0) {
-        durableEmit(client, 'domino', { success: false, messages: [this.i18n.translate('ws.domino.boneyardEmpty', lang)] });
+      // Draw is only legal when the player has no playable tile (same rule the
+      // PWA enforces in the UI); otherwise a player could stall/burn the
+      // boneyard to steer the game towards a favourable blocked ending.
+      const drawCheck = canDraw((game.hands.get(player_id) || []) as Tile[], normalizeOpenEnds(game.open_ends), game.boneyard.length);
+      if (!drawCheck.allowed) {
+        const key = drawCheck.reason === 'boneyard_empty' ? 'ws.domino.boneyardEmpty' : 'ws.domino.cannotDrawHasMove';
+        this.logger.warn(`[Domino] ❌ Draw rejected (${drawCheck.reason}) | player=${player_id} | room=${room_id}`);
+        durableEmit(client, 'domino', { success: false, messages: [this.i18n.translate(key, lang)] });
         return;
       }
 
@@ -684,6 +690,18 @@ export class DominoGateway implements OnGatewayInit, OnGatewayConnection, OnGate
       const game = await this.dominoModel.findOne({ room_id: new Types.ObjectId(room_id) });
       if (!game) throw new Error('Game not found');
       if (game.player_ids[game.current_player_index]?.toString() !== player_id) throw new Error('Not your turn');
+
+      // A voluntary pass is only legal when the player is genuinely blocked: no
+      // playable tile AND an empty boneyard. Without this, colluding players
+      // could accumulate consecutive passes and force a "blocked_game" payout.
+      // (Turn timeouts do not go through here; they eliminate via eliminatePlayer.)
+      const passCheck = canPass((game.hands.get(player_id) || []) as Tile[], normalizeOpenEnds(game.open_ends), game.boneyard.length);
+      if (!passCheck.allowed) {
+        const key = passCheck.reason === 'has_playable_tile' ? 'ws.domino.cannotPassHasMove' : 'ws.domino.cannotPassBoneyardNotEmpty';
+        this.logger.warn(`[Domino] ❌ Pass rejected (${passCheck.reason}) | player=${player_id} | room=${room_id}`);
+        durableEmit(client, 'domino', { success: false, messages: [this.i18n.translate(key, lang)] });
+        return;
+      }
 
       game.consecutive_passes++;
       const playerIdsStr = game.player_ids.map((p: any) => p.toString());

@@ -45,7 +45,7 @@ suite('MongoDB financial transactions and restart recovery', () => {
     await ledger.onModuleInit(); await payments.onModuleInit();
   });
   beforeEach(async () => {
-    for (const name of ['finance_requests', 'finance_accounts', 'finance_journals', 'finance_orders', 'finance_quotes', 'finance_challenges', 'finance_eligibility', 'finance_ipn', 'finance_resolution_requests', 'finance_admin_audit', 'finance_mfa_uses', 'finance_return_requests', 'finance_provider_limits', 'users']) {
+    for (const name of ['finance_requests', 'finance_accounts', 'finance_journals', 'finance_orders', 'finance_quotes', 'finance_challenges', 'finance_eligibility', 'finance_ipn', 'finance_resolution_requests', 'finance_admin_audit', 'finance_admin_limits', 'finance_mfa_uses', 'finance_return_requests', 'finance_provider_limits', 'users']) {
       await db.collection(name).deleteMany({});
     }
     jest.clearAllMocks();
@@ -81,6 +81,53 @@ suite('MongoDB financial transactions and restart recovery', () => {
     expect((await ledger.balances(userId)).available).toBe('90.000000');
     expect(await db.collection('finance_admin_audit').countDocuments({})).toBe(1);
   });
+  async function fundHouse(amount: string) {
+    await ledger.transaction(s => ledger.post('test:house-opening', [
+      { account: 'external:opening', amount: `-${amount}` }, { account: 'house:main', amount },
+    ], s));
+  }
+  it('caps a single manual adjustment at ADMIN_ADJUSTMENT_MAX_USDT without consuming the MFA code', async () => {
+    await fundHouse('1000');
+    const admin = new PaymentsAdminController(db, config, ledger);
+    const code = totp('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+    const body: any = { userId, amount: '500.000001', direction: 'credit', reason: 'Sandbox audited correction', code };
+    await expect(admin.adjust({ id: otherId } as any, body, 'test-adjustment-cap-0001')).rejects.toThrow('ADJUSTMENT_LIMIT_EXCEEDED');
+    await expect(admin.adjust({ id: otherId } as any, { ...body, direction: 'debit' }, 'test-adjustment-cap-0002')).rejects.toThrow('ADJUSTMENT_LIMIT_EXCEEDED');
+    const configured = new PaymentsAdminController(db, new ConfigService({ ...env, ADMIN_ADJUSTMENT_MAX_USDT: '20' }), ledger);
+    await expect(configured.adjust({ id: otherId } as any, { ...body, amount: '20.5' }, 'test-adjustment-cap-0003')).rejects.toThrow('ADJUSTMENT_LIMIT_EXCEEDED');
+    expect(await db.collection('finance_journals').countDocuments({})).toBe(1);
+    // The rejected attempts did not burn the TOTP counter.
+    await admin.adjust({ id: otherId } as any, { ...body, amount: '500' }, 'test-adjustment-cap-0004');
+    expect((await ledger.balances(userId)).available).toBe('500.000000');
+  });
+  it('caps each admin\'s rolling 24 hour adjustment total at ADMIN_ADJUSTMENT_DAILY_MAX_USDT', async () => {
+    await fundHouse('1000');
+    const recent = new Date(Date.now() - 3600000);
+    const old = new Date(Date.now() - 2 * 86400000);
+    await db.collection('finance_admin_audit').insertMany([
+      { _id: `admin:adjustment:${otherId}:fixture-0001` as any, adminId: otherId, result: { amount: '400.000000', direction: 'credit' }, createdAt: recent },
+      { _id: `admin:adjustment:${otherId}:fixture-0002` as any, adminId: otherId, result: { amount: '450.000000', direction: 'debit' }, createdAt: recent },
+      { _id: `admin:adjustment:${otherId}:fixture-0003` as any, adminId: otherId, result: { amount: '500.000000', direction: 'credit' }, createdAt: old },
+      { _id: `admin:adjustment:${userId}:fixture-0004` as any, adminId: userId, result: { amount: '500.000000', direction: 'credit' }, createdAt: recent },
+      { _id: `admin:review:${otherId}:fixture-0005` as any, adminId: otherId, result: { id: 'x', status: 'rejected' }, createdAt: recent },
+    ]);
+    const admin = new PaymentsAdminController(db, new ConfigService({ ...env, ADMIN_ADJUSTMENT_DAILY_MAX_USDT: '1000' }), ledger);
+    const body: any = { userId, amount: '150.000001', direction: 'credit', reason: 'Sandbox audited correction', code: totp('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ') };
+    await expect(admin.adjust({ id: otherId } as any, body, 'test-adjustment-day-0001')).rejects.toThrow('ADJUSTMENT_DAILY_LIMIT_EXCEEDED');
+    await admin.adjust({ id: otherId } as any, { ...body, amount: '150' }, 'test-adjustment-day-0002');
+    expect((await ledger.balances(userId)).available).toBe('150.000000');
+    // The successful adjustment now counts toward the window as well.
+    const next = { ...body, amount: '0.000001', code: totp('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', Date.now() + 30000) };
+    await expect(admin.adjust({ id: otherId } as any, next, 'test-adjustment-day-0003')).rejects.toThrow('ADJUSTMENT_DAILY_LIMIT_EXCEEDED');
+  });
+  it.each([['ADMIN_ADJUSTMENT_MAX_USDT', 'abc'], ['ADMIN_ADJUSTMENT_MAX_USDT', '0'], ['ADMIN_ADJUSTMENT_DAILY_MAX_USDT', '-1'], ['ADMIN_ADJUSTMENT_DAILY_MAX_USDT', '1e9']])(
+    'refuses every adjustment when %s is malformed (%s)', async (key, value) => {
+      const admin = new PaymentsAdminController(db, new ConfigService({ ...env, [key]: value }), ledger);
+      const body: any = { userId, amount: '1', direction: 'credit', reason: 'Sandbox audited correction', code: totp('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ') };
+      await expect(admin.adjust({ id: otherId } as any, body, 'test-adjustment-bad-0001')).rejects.toThrow('ADJUSTMENT_LIMIT_MISCONFIGURED');
+      expect(await db.collection('finance_journals').countDocuments({})).toBe(0);
+      expect(await db.collection('finance_admin_audit').countDocuments({})).toBe(0);
+    });
   it('shares provider submission limits across concurrent workers', async () => {
     const client = new NowPaymentsClient(config, db);
     const attempts = await Promise.all(Array.from({ length: 10 }, () => client.claimSubmissionSlot('deposit')));
@@ -201,6 +248,55 @@ suite('MongoDB financial transactions and restart recovery', () => {
     await worker.reconcileDeposit(order, 'late-1');
     expect(await db.collection('finance_orders').findOne({ _id: order._id })).toMatchObject({ status: 'confirmed', credited: '9.500000' });
     expect(await ledger.balances(userId)).toMatchObject({ available: '9.500000' });
+  });
+  it('credits an overpaid deposit that breaks the 24h limit, flags it for AML and reviews later withdrawals', async () => {
+    await db.collection('finance_orders').insertOne({ userId, kind: 'deposit', key: 'earlier-credited', amount: '600.000000', credited: '600.000000',
+      status: 'confirmed', currency: 'usdttrc20', createdAt: new Date(), confirmedAt: new Date() });
+    // Within the limit: credited, not flagged.
+    const small: any = { _id: new Types.ObjectId(), userId, kind: 'deposit', key: randomUUID(), amount: '10.000000', currency: 'usdttrc20', status: 'waiting', providerId: 'aml-ok' };
+    await db.collection('finance_orders').insertOne(small);
+    provider.deposit.mockResolvedValueOnce({ payment_id: 'aml-ok', order_id: String(small._id), pay_currency: 'usdttrc20', pay_amount: '10',
+      payment_status: 'finished', actually_paid: '400', outcome_currency: 'usdttrc20', outcome_amount: '400' });
+    await worker.reconcileDeposit(small, 'aml-ok');
+    expect(await db.collection('finance_orders').findOne({ _id: small._id })).not.toHaveProperty('aml_flag');
+    // Requested 10 but sent 50000: the funds are credited in full, and the order is flagged.
+    const order: any = { _id: new Types.ObjectId(), userId, kind: 'deposit', key: randomUUID(), amount: '10.000000', currency: 'usdttrc20', status: 'waiting', providerId: 'aml-1' };
+    await db.collection('finance_orders').insertOne(order);
+    provider.deposit.mockResolvedValue({ payment_id: 'aml-1', order_id: String(order._id), pay_currency: 'usdttrc20', pay_amount: '10',
+      payment_status: 'finished', actually_paid: '50000', outcome_currency: 'usdttrc20', outcome_amount: '50000' });
+    const warn = jest.spyOn((worker as any).logger, 'warn').mockImplementation(() => undefined);
+    await worker.reconcileDeposit(order, 'aml-1');
+    await worker.reconcileDeposit(order, 'aml-1');
+    expect(warn.mock.calls.filter(([line]) => String(line).includes('event=deposit_limit_exceeded_on_credit'))).toHaveLength(1);
+    warn.mockRestore();
+    provider.deposit.mockReset();
+    const flagged = await db.collection('finance_orders').findOne({ _id: order._id });
+    expect(flagged).toMatchObject({ status: 'confirmed', credited: '50000.000000', aml_flag: 'deposit_limit_exceeded', aml_credited_24h: '51000.000000', aml_limit_24h: '1000.000000' });
+    expect(flagged?.aml_flagged_at).toBeInstanceOf(Date);
+    expect(await ledger.balances(userId)).toMatchObject({ available: '50400.000000' });
+    const admin = new PaymentsAdminController(db, config, ledger);
+    expect((await admin.amlFlags()).map(o => String(o._id))).toEqual([String(order._id)]);
+    // A small withdrawal that would normally be reserved goes to review while the flag is open.
+    const first = await verificationOrder('10.000000');
+    expect(await payments.verifyWithdrawal(userId, first, '123456', randomUUID())).toMatchObject({ status: 'review', reviewReason: 'aml' });
+    const body = { reason: 'Source of funds documented', code: totp('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ') };
+    await admin.acknowledgeAmlFlag({ id: otherId } as any, { id: String(order._id) }, body, 'aml-ack-key-0001');
+    expect(await admin.acknowledgeAmlFlag({ id: otherId } as any, { id: String(order._id) }, body, 'aml-ack-key-0001')).toEqual({ id: String(order._id), acknowledged: true });
+    expect(await db.collection('finance_orders').findOne({ _id: order._id })).toMatchObject({ aml_acknowledged_by: otherId });
+    expect(await admin.amlFlags()).toHaveLength(0);
+    const second = await verificationOrder('10.000000');
+    expect(await payments.verifyWithdrawal(userId, second, '123456', randomUUID())).toMatchObject({ status: 'reserved' });
+  });
+  it('flags a credited deposit when DEPOSIT_LIMIT_24H is malformed instead of withholding it', async () => {
+    const misconfigured = new ConfigService({ ...env, DEPOSIT_LIMIT_24H: 'none' });
+    const strictWorker = new PaymentsWorker(db, misconfigured, provider, ledger, payments);
+    const order: any = { _id: new Types.ObjectId(), userId, kind: 'deposit', key: randomUUID(), amount: '10.000000', currency: 'usdttrc20', status: 'waiting', providerId: 'aml-2' };
+    await db.collection('finance_orders').insertOne(order);
+    provider.deposit.mockResolvedValueOnce({ payment_id: 'aml-2', order_id: String(order._id), pay_currency: 'usdttrc20', pay_amount: '10',
+      payment_status: 'finished', actually_paid: '10', outcome_currency: 'usdttrc20', outcome_amount: '10' });
+    await strictWorker.reconcileDeposit(order, 'aml-2');
+    expect(await db.collection('finance_orders').findOne({ _id: order._id })).toMatchObject({ status: 'confirmed', credited: '10.000000', aml_flag: 'deposit_limit_exceeded', aml_limit_24h: null });
+    expect(await ledger.balances(userId)).toMatchObject({ available: '10.000000' });
   });
   it('accepts a sandbox deposit without local country or KYC provisioning', async () => {
     await db.collection('finance_eligibility').deleteMany({});
@@ -379,6 +475,16 @@ suite('MongoDB financial transactions and restart recovery', () => {
     expect((await db.collection('finance_orders').findOne({ _id: id }))?.providerId).toBeUndefined();
     expect((await db.collection('finance_resolution_requests').findOne({ _id: request._id }))?.status).toBe('rejected');
     expect(await db.collection('finance_journals').countDocuments({})).toBe(0);
+  });
+  it('closes a link request whose provider identifier does not exist, leaving the order uncertain', async () => {
+    const id = new Types.ObjectId();
+    await db.collection('finance_orders').insertOne({ _id: id, userId, kind: 'withdrawal', key: 'missing-id-test', status: 'uncertain', currency: 'usdtmatic', address: 'test-address', net: '10.000000' });
+    const request: any = { _id: new Types.ObjectId(), orderId: String(id), providerId: 'nowpayment', adminId: otherId, reason: 'Typed a wrong identifier', status: 'pending' };
+    await db.collection('finance_resolution_requests').insertOne(request);
+    provider.payout.mockRejectedValueOnce(new NowPaymentsRejectedError(404, null, 'Endpoint not found'));
+    await worker.resolveUncertain(request);
+    expect(await db.collection('finance_resolution_requests').findOne({ _id: request._id })).toMatchObject({ status: 'rejected', reasonCode: 'PROVIDER_ID_NOT_FOUND' });
+    expect((await db.collection('finance_orders').findOne({ _id: id }))?.status).toBe('uncertain');
   });
   it('binds a proven provider operation without sending or moving funds again', async () => {
     const id = new Types.ObjectId();

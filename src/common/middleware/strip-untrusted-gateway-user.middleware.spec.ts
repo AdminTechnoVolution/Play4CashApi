@@ -101,4 +101,53 @@ describe('strip-untrusted-gateway-user.middleware', () => {
     expect(r.headers['x-gateway-user']).toBeUndefined();
     expect((r as ReqLike & { gatewayGeoCountry?: string }).gatewayGeoCountry).toBeUndefined();
   });
+
+  describe('x-p4c-client-ip', () => {
+    const secretCfg = () => configMock({
+      'gateway.trustHeaderName': 'x-gateway-internal',
+      'gateway.trustSecret': 's3cret',
+      'gateway.trustedIps': [],
+    });
+    type Out = ReqLike & { gatewayClientIp?: string };
+
+    it('is accepted from a trusted gateway even without x-gateway-user (public routes)', () => {
+      const r = run(secretCfg(), {
+        headers: { 'x-gateway-internal': 's3cret', 'x-p4c-client-ip': '203.0.113.9' },
+      }) as Out;
+      expect(r.gatewayClientIp).toBe('203.0.113.9');
+      expect(r.headers['x-p4c-client-ip']).toBeUndefined();
+    });
+
+    it('normalizes IPv4-mapped IPv6 and rejects non-IP values', () => {
+      const ok = run(secretCfg(), {
+        headers: { 'x-gateway-internal': 's3cret', 'x-p4c-client-ip': '::ffff:198.51.100.4' },
+      }) as Out;
+      expect(ok.gatewayClientIp).toBe('198.51.100.4');
+      const bad = run(secretCfg(), {
+        headers: { 'x-gateway-internal': 's3cret', 'x-p4c-client-ip': 'evil, 1.2.3.4' },
+      }) as Out;
+      expect(bad.gatewayClientIp).toBeUndefined();
+      expect(bad.headers['x-p4c-client-ip']).toBeUndefined();
+    });
+
+    it('is stripped and ignored on untrusted requests', () => {
+      const r = run(secretCfg(), {
+        headers: { 'x-gateway-internal': 'wrong', 'x-p4c-client-ip': '203.0.113.9' },
+      }) as Out;
+      expect(r.gatewayClientIp).toBeUndefined();
+      expect(r.headers['x-p4c-client-ip']).toBeUndefined();
+
+      const noCfg = run(configMock({}), { headers: { 'x-p4c-client-ip': '203.0.113.9' } }) as Out;
+      expect(noCfg.gatewayClientIp).toBeUndefined();
+      expect(noCfg.headers['x-p4c-client-ip']).toBeUndefined();
+    });
+
+    it('is accepted from a trusted gateway IP', () => {
+      const r = run(configMock({ 'gateway.trustedIps': ['10.0.0.5'] }), {
+        headers: { 'x-p4c-client-ip': '203.0.113.9' },
+        socket: { remoteAddress: '10.0.0.5' },
+      }) as Out;
+      expect(r.gatewayClientIp).toBe('203.0.113.9');
+    });
+  });
 });

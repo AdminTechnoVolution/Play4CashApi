@@ -753,6 +753,8 @@ export class RoomService {
             game_ready_at: new Date(),
             start_protocol: 1,
             preparation_deadline_at: new Date(Date.now() + MATCH_PREPARATION_MS),
+            // Player 1 fires first; the gateway only accepts shots from the persisted shooter.
+            current_shooter_id: room.players[0].playerId,
             updated_at: new Date(),
           },
         },

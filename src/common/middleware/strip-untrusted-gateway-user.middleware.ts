@@ -1,4 +1,7 @@
 import type { ConfigService } from '@nestjs/config';
+import { isIP } from 'net';
+
+export const GATEWAY_CLIENT_IP_HEADER = 'x-p4c-client-ip';
 
 /**
  * Removes spoofable `x-gateway-user` unless the request is trusted:
@@ -7,6 +10,10 @@ import type { ConfigService } from '@nestjs/config';
  *
  * If neither secret nor IPs are configured, **always** strips `x-gateway-user` (direct API access).
  * Always removes the internal trust header before the rest of the pipeline runs.
+ *
+ * `x-p4c-client-ip` (real client IP as resolved by the gateway) is accepted only from a trusted
+ * request and exposed as `req.gatewayClientIp`; RateLimitGuard keys limits by it. The header is
+ * always removed so it can never be spoofed by direct callers.
  */
 export function createStripUntrustedGatewayUserMiddleware(config: ConfigService) {
   return (req: Record<string, unknown>, _res: unknown, next: () => void): void => {
@@ -33,6 +40,12 @@ export function createStripUntrustedGatewayUserMiddleware(config: ConfigService)
       (req as Record<string, unknown>).gatewayGeoCountry = headers['x-p4c-geo-country'];
     }
     delete headers['x-p4c-geo-country'];
+    delete (req as Record<string, unknown>).gatewayClientIp;
+    const clientIp = trusted ? parseClientIp(headers[GATEWAY_CLIENT_IP_HEADER]) : undefined;
+    if (clientIp) {
+      (req as Record<string, unknown>).gatewayClientIp = clientIp;
+    }
+    delete headers[GATEWAY_CLIENT_IP_HEADER];
     const hasTrustConfig = !!secret || trustedIps.length > 0;
     if (!hasTrustConfig || !trusted) {
       delete headers['x-gateway-user'];
@@ -64,4 +77,11 @@ function parseGatewayUser(value: string | string[] | undefined): Record<string, 
   } catch {
     return undefined;
   }
+}
+
+function parseClientIp(value: string | string[] | undefined): string | undefined {
+  const raw = (Array.isArray(value) ? value[0] : value)?.trim();
+  if (!raw) return undefined;
+  const ip = raw.startsWith('::ffff:') ? raw.slice('::ffff:'.length) : raw;
+  return isIP(ip) ? ip : undefined;
 }

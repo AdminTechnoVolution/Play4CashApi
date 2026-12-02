@@ -9,6 +9,13 @@ export const PIECES = {
 
 export const COLORS = { WHITE: 'w', BLACK: 'b' } as const;
 
+/** Pieces a pawn may promote to. Anything else (king, pawn, garbage) is rejected. */
+export const PROMOTION_PIECES: readonly string[] = [PIECES.QUEEN, PIECES.ROOK, PIECES.BISHOP, PIECES.KNIGHT];
+
+/** True when `value` is absent (defaults to queen) or a valid promotion piece code. */
+export const isValidPromotion = (value: unknown): boolean =>
+  value === undefined || value === null || value === '' || (typeof value === 'string' && PROMOTION_PIECES.includes(value));
+
 export type BoardCell = { type: string; color: string } | null;
 export type Board = BoardCell[][];
 export interface GameState {
@@ -143,7 +150,11 @@ export const applyMove = (move: any, board: Board, state: GameState): { nextBoar
     if (move.enPassant) nextBoard[move.from.row][move.to.col] = null;
     if (Math.abs(move.to.row - move.from.row) === 2) nextState.en_passant_target = { row: (move.from.row+move.to.row)/2, col: move.from.col };
     const lastRank = piece.color === COLORS.WHITE ? 0 : 7;
-    if (move.to.row === lastRank) nextBoard[move.to.row][move.to.col] = { type: move.promotion || PIECES.QUEEN, color: piece.color };
+    if (move.to.row === lastRank) {
+      // Defense in depth: never write an unvalidated client value into the board.
+      const promo = typeof move.promotion === 'string' && PROMOTION_PIECES.includes(move.promotion) ? move.promotion : PIECES.QUEEN;
+      nextBoard[move.to.row][move.to.col] = { type: promo, color: piece.color };
+    }
   }
   if (move.castle) {
     const r = piece.color === COLORS.WHITE ? 7 : 0;

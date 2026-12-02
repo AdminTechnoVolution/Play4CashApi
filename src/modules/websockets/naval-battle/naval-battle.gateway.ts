@@ -1,4 +1,5 @@
-import { MATCH_PREPARATION_MS } from '../../../common/ws/match-start';
+import { isPreparing, MATCH_PREPARATION_MS } from '../../../common/ws/match-start';
+import { commandContext } from '../../../common/reliable-commands/context';
 import { ReliableDisconnectAction, registerReliableDisconnectHandler } from '../../../common/reliable-commands/reliable-commands';
 import { validateFleet } from '../../naval-battle/placement.validation';
 import { durableEmit, ReliableAction, ReliableInternalAction, ReliableReadAction } from '../../../common/reliable-commands/reliable-commands';
@@ -29,6 +30,18 @@ const clearTimer = (id: string) => { const t = turnTimers.get(id); if (t) { clea
 
 /** History holds shots only: confirming a fleet over REST also records a move, which has no target cell. */
 const isShot = (move: any) => Number.isInteger(move?.data?.row) && Number.isInteger(move?.data?.col);
+
+const NAVAL = 'naval-battle';
+/** A local legacy timer may fire a moment before the durable row it mirrors; anything earlier than this is stale. */
+const EARLY_TIMEOUT_TOLERANCE_MS = 1500;
+const reliableCommands = () => process.env.RELIABLE_COMMANDS_ENABLED === 'true';
+const turnSecondsOf = (room: any): number => Number(room?.turn_timer_seconds ?? room?.game_id?.turn_timer_seconds ?? 30) || 30;
+/** Seconds left in the persisted turn: a resync re-arms the remainder, never a fresh full turn. */
+export const remainingTurnSeconds = (room: any, now = Date.now()): number => {
+  const limit = turnSecondsOf(room);
+  const started = room?.turn_start_time ? new Date(room.turn_start_time).getTime() : now;
+  return Math.max(5, Math.ceil(limit - (now - started) / 1000));
+};
 
 @WebSocketGateway({ namespace: '/naval-battle', cors: buildWebSocketCorsOptions() })
 export class NavalBattleGateway implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect, OnModuleInit {
@@ -136,7 +149,7 @@ export class NavalBattleGateway implements OnGatewayInit, OnGatewayConnection, O
         {
           $pull: { players: { playerId: new Types.ObjectId(player_id) } },
           $set: { status: 'waiting', updated_at: new Date() },
-          $unset: { started_at: 1, game_ready_at: 1, start_lock: 1, start_locked_at: 1 },
+          $unset: { started_at: 1, game_ready_at: 1, start_lock: 1, start_locked_at: 1, current_shooter_id: 1 },
         },
         { returnDocument: 'after' },
       );
@@ -227,6 +240,41 @@ export class NavalBattleGateway implements OnGatewayInit, OnGatewayConnection, O
     if (gameId) this.roomsGateway.broadcastRoomUpdate(gameId, 'roomDeleted', { id: room_id });
   }
 
+  /** The durable turn deadline row of this room, read inside the current command transaction when there is one. */
+  private async readDeadline(room_id: string): Promise<{ player_id: string; expires_at: Date } | null> {
+    const db = (this.roomModel as any)?.db;
+    if (!db?.collection) return null;
+    return db.collection('turn_deadlines').findOne({ game_name: NAVAL, room_id: String(room_id) },
+      { session: commandContext.getStore()?.session }) as any;
+  }
+
+  /**
+   * The persisted shooter of a started match. Rooms started before `current_shooter_id` existed fall back to the
+   * durable deadline owner, or to player 1 when nobody has fired yet; the first accepted shot then persists it.
+   */
+  private async currentShooterId(room: any): Promise<string | null> {
+    if (room?.current_shooter_id) return String(room.current_shooter_id);
+    const deadline = await this.readDeadline(String(room._id));
+    if (deadline?.player_id && room.players.some((p: any) => p.playerId.toString() === String(deadline.player_id))) return String(deadline.player_id);
+    const anyShot = room.players.some((p: any) => (p.moves ?? []).some(isShot));
+    return anyShot ? null : room.players[0]?.playerId?.toString() ?? null;
+  }
+
+  /** On join/get_state: keep the existing deadline; only re-arm when none exists (e.g. lost) — never extend it. */
+  private async resumeTurnTimer(client: Socket, room: any, player_id: string): Promise<void> {
+    if (isPreparing(room)) return; // the start barrier creates the first deadline
+    const room_id = String(room._id);
+    const deadline = await this.readDeadline(room_id);
+    if (deadline && String(deadline.player_id) === player_id) {
+      if (!reliableCommands() && !turnTimers.has(client.id)) {
+        const ms = Math.max(1000, new Date(deadline.expires_at).getTime() - Date.now());
+        this.armLocalTimer(client, room_id, player_id, ms);
+      }
+      return;
+    }
+    this.startTimer(client, room_id, remainingTurnSeconds(room));
+  }
+
   @SubscribeMessage('join')
   @ReliableReadAction()
   async handleJoin(@ConnectedSocket() client: Socket, @MessageBody() payload: { room_id: string }) {
@@ -271,13 +319,8 @@ export class NavalBattleGateway implements OnGatewayInit, OnGatewayConnection, O
 
       let shotFrom = 'Unknown';
       if (room.status === RoomStatus.STARTED) {
-        const sockets = await this.server.in(room_id).fetchSockets();
-        const activeTimerSocket = sockets.find(s => turnTimers.has(s.id) && !(s as any).data.isSpectator);
-        if (activeTimerSocket) {
-           shotFrom = await this.getCachedUsername((activeTimerSocket as any).data.player_id);
-        } else {
-           shotFrom = player1;
-        }
+        const shooterId = await this.currentShooterId(room);
+        shotFrom = shooterId ? await this.getCachedUsername(shooterId) : player1;
       }
 
       return durableEmit(client, 'naval-battle', { success: true, data: {
@@ -310,10 +353,7 @@ export class NavalBattleGateway implements OnGatewayInit, OnGatewayConnection, O
     const opponentPlacement = opponentObjId
       ? await this.placementModel.findOne({ room_id: roomObjId, player_id: opponentObjId })
       : null;
-    const [timeLeft, lastMoveIndexStr] = await Promise.all([
-      this.redis.get(`timer:naval-battle:${room_id}`),
-      this.redis.get(`last_move_index:naval-battle:${room_id}:${player_id}`),
-    ]);
+    const lastMoveIndexStr = await this.redis.get(`last_move_index:naval-battle:${room_id}:${player_id}`);
 
     if (myPlacement) {
       const history = room.players.flatMap((p, i) => p.moves.filter(isShot).map(m => ({ ...m.data, player: i === 0 ? player1 : player2 })));
@@ -325,18 +365,14 @@ export class NavalBattleGateway implements OnGatewayInit, OnGatewayConnection, O
         await this.redis.del(`last_move_index:naval-battle:${room_id}:${player_id}`);
       }
 
-      const sockets = await this.server.in(room_id).fetchSockets();
-      const opponentSocket = sockets.find(s => (s as any).data.player_id === opponent_id && !(s as any).data.isSpectator);
-      const isOpponentTurn = opponentSocket && turnTimers.has(opponentSocket.id);
       const placementsReady = Boolean(opponentPlacement);
-      const isMyTurn =
-        placementsReady && !isOpponentTurn && room.status === RoomStatus.STARTED;
+      const started = room.status === RoomStatus.STARTED;
+      // Turn ownership is the persisted shooter, never a per-pod in-memory timer.
+      const shooterId = placementsReady && started ? await this.currentShooterId(room) : null;
+      const isMyTurn = Boolean(shooterId) && shooterId === player_id;
+      const turnOf = shooterId ? (shooterId === p1Id ? player1 : shooterId === p2Id ? player2 : await this.getCachedUsername(shooterId)) : player1;
 
-      if (isMyTurn) {
-        const remaining = Number(timeLeft) || 30;
-        this.startTimer(client, room_id, remaining);
-        await this.redis.del(`timer:naval-battle:${room_id}`);
-      }
+      if (isMyTurn) await this.resumeTurnTimer(client, room, player_id);
 
       return durableEmit(client, 'naval-battle', { success: true, data: {
         ships: myPlacement.ships,
@@ -349,7 +385,7 @@ export class NavalBattleGateway implements OnGatewayInit, OnGatewayConnection, O
         turnTimerSeconds: 30,
         isSpectator: false,
         player1, player2,
-        turnOf: isMyTurn ? player1 : player2,
+        turnOf,
         history,
         missedShots
       }, messages: [this.i18n.translate('ws.games.roomReconnected', lang)] });
@@ -416,7 +452,9 @@ export class NavalBattleGateway implements OnGatewayInit, OnGatewayConnection, O
       // think they had moved the room to "started").
       const transitioned = await this.roomModel.findOneAndUpdate(
         { _id: room_id, status: { $in: ['waiting', 'started'] }, game_ready_at: null },
-        { $set: { status: 'started', game_ready_at: new Date(), start_protocol: 1, preparation_deadline_at: new Date(Date.now() + MATCH_PREPARATION_MS) } },
+        { $set: { status: 'started', game_ready_at: new Date(), start_protocol: 1, preparation_deadline_at: new Date(Date.now() + MATCH_PREPARATION_MS),
+          // Player 1 fires first; only the persisted shooter may fire.
+          current_shooter_id: startedRoom.players[0].playerId } },
         { returnDocument: 'after' },
       );
       if (!transitioned) return;
@@ -466,15 +504,25 @@ export class NavalBattleGateway implements OnGatewayInit, OnGatewayConnection, O
     const room = await this.roomModel.findById(room_id).populate('game_id', 'turn_timer_seconds');
     if (!room || room.status !== 'started') return durableEmit(client, 'naval-battle', { success: false, messages: [this.i18n.translate('ws.games.roomInactive', lang)] });
 
-    const timerSeconds = (room.game_id as any)?.turn_timer_seconds ?? 30;
+    const notYourTurn = () => durableEmit(client, 'naval-battle', { success: false, messages: [this.i18n.translate('ws.games.notYourTurn', lang)] });
+    // Only the persisted shooter may fire (checked again atomically by the claim below).
+    const shooterId = await this.currentShooterId(room);
+    if (!shooterId || shooterId !== player_id) {
+      this.logger.warn(`[NavalBattle] ⛔ Fire out of turn | room=${room_id} | player=${player_id} | shooter=${shooterId}`);
+      return notYourTurn();
+    }
+
+    const timerSeconds = turnSecondsOf(room);
     const roomObjId = new Types.ObjectId(room_id);
-    const myPlacement = await this.placementModel.findOne({ room_id: roomObjId, player_id: new Types.ObjectId(player_id) });
+    const playerObjId = new Types.ObjectId(player_id);
+    const myPlacement = await this.placementModel.findOne({ room_id: roomObjId, player_id: playerObjId });
     const opponent = room.players.find((p: any) => p.playerId.toString() !== player_id);
-    const opponentPlacement = await this.placementModel.findOne({ room_id: roomObjId, player_id: new Types.ObjectId(opponent?.playerId.toString()) });
+    const opponentPlacement = opponent ? await this.placementModel.findOne({ room_id: roomObjId, player_id: new Types.ObjectId(opponent.playerId.toString()) }) : null;
 
-    if (!myPlacement || !opponentPlacement) return durableEmit(client, 'naval-battle', { success: false, messages: [this.i18n.translate('ws.games.placementNotFound', lang)] });
+    if (!opponent || !myPlacement || !opponentPlacement) return durableEmit(client, 'naval-battle', { success: false, messages: [this.i18n.translate('ws.games.placementNotFound', lang)] });
 
-    const alreadyFired = myPlacement.shotsFired.some(s => s[0] === row && s[1] === col);
+    const previousShots: number[][] = (myPlacement.shotsFired ?? []).map((s: any) => [s[0], s[1]]);
+    const alreadyFired = previousShots.some(s => s[0] === row && s[1] === col);
     if (alreadyFired) return durableEmit(client, 'naval-battle', { success: false, messages: [this.i18n.translate('ws.games.alreadyFiredCell', lang)] });
 
     let hit = false, shipType: string | null = null;
@@ -486,28 +534,57 @@ export class NavalBattleGateway implements OnGatewayInit, OnGatewayConnection, O
       }
     }
 
-    myPlacement.shotsFired.push([row, col]);
-    await myPlacement.save();
-
-    const moveIndex = room.players.find((p: any) => p.playerId.toString() === player_id)?.moves?.length ?? 0;
-    await this.roomModel.updateOne({ _id: roomObjId, 'players.playerId': new Types.ObjectId(player_id) }, { $push: { 'players.$.moves': { data: { row, col, outcome: 'pending' } } } });
-
-    const allSunk = opponentPlacement.ships.every(ship => ship.cells.every(cell => myPlacement.shotsFired.some(s => s[0] === cell[0] && s[1] === cell[1])));
-
+    const shots = [...previousShots, [row, col]];
+    const isFired = (cell: number[]) => shots.some(s => s[0] === cell[0] && s[1] === cell[1]);
+    const allSunk = opponentPlacement.ships.every(ship => ship.cells.every(isFired));
     let outcome = 'miss';
     if (allSunk) outcome = 'win';
-    else if (hit) {
-      const allHit = opponentPlacement.ships.find(s => s.type === shipType)?.cells.every(cell => myPlacement.shotsFired.some(s => s[0] === cell[0] && s[1] === cell[1]));
-      outcome = allHit ? 'sunk' : 'hit';
+    else if (hit) outcome = opponentPlacement.ships.find(s => s.type === shipType)?.cells.every(isFired) ? 'sunk' : 'hit';
+
+    // Only a plain hit keeps the turn; a miss or a sunk ship passes it (product rule: "You sank the X! Opponent's turn").
+    const keepTurn = outcome === 'hit' || outcome === 'win';
+    const nextShooterId = keepTurn ? player_id : opponent.playerId.toString();
+    const turnStart = new Date();
+
+    // Atomic check + claim: succeeds only while this player is still the shooter, so two concurrent fires cannot
+    // both pass after a miss hands the turn over.
+    const claimed = await this.roomModel.findOneAndUpdate(
+      { _id: roomObjId, status: 'started',
+        ...(room.current_shooter_id ? { current_shooter_id: playerObjId } : { $or: [{ current_shooter_id: null }, { current_shooter_id: playerObjId }] }) },
+      { $set: { current_shooter_id: new Types.ObjectId(nextShooterId), turn_start_time: turnStart } },
+      { returnDocument: 'after' },
+    );
+    if (!claimed) return notYourTurn();
+
+    // The shot only lands if no other shot of this player landed since we read the board (outcome stays exact).
+    const recorded = await this.placementModel.findOneAndUpdate(
+      { _id: myPlacement._id, shotsFired: { $size: previousShots.length } },
+      { $push: { shotsFired: [row, col] } },
+      { returnDocument: 'after' },
+    );
+    if (!recorded) {
+      if (!keepTurn) {
+        await this.roomModel.updateOne(
+          { _id: roomObjId, status: 'started', current_shooter_id: new Types.ObjectId(nextShooterId), turn_start_time: turnStart },
+          { $set: { current_shooter_id: playerObjId } },
+        );
+      }
+      return durableEmit(client, 'naval-battle', { success: false, messages: [this.i18n.translate('ws.games.alreadyFiredCell', lang)] });
     }
 
-    await this.roomModel.updateOne({ _id: roomObjId, 'players.playerId': new Types.ObjectId(player_id) }, { $set: { [`players.${room.players.findIndex((p: any) => p.playerId.toString() === player_id)}.moves.${moveIndex}.data.outcome`]: outcome, [`players.${room.players.findIndex((p: any) => p.playerId.toString() === player_id)}.moves.${moveIndex}.data.shipType`]: shipType } });
+    await this.roomModel.updateOne({ _id: roomObjId, 'players.playerId': playerObjId }, { $push: { 'players.$.moves': { data: { row, col, outcome, shipType } } } });
 
     if (allSunk) {
-      room.status = 'finished'; room.winner = new Types.ObjectId(player_id); room.winner_reason = 'normal'; room.finished_at = new Date();
-      await room.save();
-      await this.tournamentMatchService?.tryCompleteFromFinishedRoom(room, player_id, 'normal');
-      const settlement = calculateWinnerSettlement(room.bet_amount, room.house_edge, room.players.length);
+      const finished = await this.roomModel.findOneAndUpdate(
+        { _id: roomObjId, status: 'started' },
+        { $set: { status: 'finished', winner: playerObjId, winner_reason: 'normal', finished_at: new Date() } },
+        { returnDocument: 'after' },
+      );
+      if (!finished) return;
+      clearTimer(client.id);
+      await this.turnDeadlines.cancel(NAVAL, room_id);
+      await this.tournamentMatchService?.tryCompleteFromFinishedRoom(finished, player_id, 'normal');
+      const settlement = calculateWinnerSettlement(finished.bet_amount, finished.house_edge, finished.players.length);
       const displayPrize = settlement.netPrize;
       await gameFinancialUpdate(this.userModel, 'updateOne', [{ _id: player_id }, winnerBalanceUpdate(settlement)], room_id);
       
@@ -538,23 +615,15 @@ export class NavalBattleGateway implements OnGatewayInit, OnGatewayConnection, O
       return;
     }
 
-    const keepTurn = outcome === 'hit';
     const shooterUsername = await this.getCachedUsername(player_id);
     const sockets = await this.server.in(room_id).fetchSockets();
     
     clearTimer(client.id);
-    
-    // Always update turn_start_time on any shot attempt to match timer reset
-    room.turn_start_time = new Date();
-    await room.save();
-
-    if (keepTurn) this.startTimer(client, room_id, timerSeconds);
-    else {
-      const oppSocket = sockets.find(s => (s as any).data.player_id === opponent?.playerId.toString());
-      if (opponent && oppSocket) {
-        this.startTimer(oppSocket as unknown as Socket, room_id, 30);
-      }
-    }
+    // The durable deadline always follows the persisted shooter, even when the next shooter is not connected.
+    const nextSocket = keepTurn
+      ? client
+      : sockets.find(s => (s as any).data.player_id === nextShooterId && !(s as any).data.isSpectator) as unknown as Socket | undefined;
+    this.scheduleTurn(room_id, nextShooterId, timerSeconds, nextSocket);
 
     const p1Id = room.players[0]?.playerId?.toString();
     const player1 = await this.getCachedUsername(p1Id);
@@ -586,54 +655,85 @@ export class NavalBattleGateway implements OnGatewayInit, OnGatewayConnection, O
     }
   }
 
+  /** Starts a full (or resumed) turn for the socket's player: durable deadline + legacy local timer. */
   public startTimer(socket: Socket, room_id: string, seconds: number) {
     if (!socket?.id) return;
-    clearTimer(socket.id);
     const playerId = (socket.data?.player_id as string) || '';
-    if (playerId) void this.turnDeadlines.schedule('naval-battle', room_id, playerId, seconds);
-    if (process.env.RELIABLE_COMMANDS_ENABLED === 'true') return;
-    const t = setTimeout(() => void this.executeNavalTurnTimeout(room_id, playerId), seconds * 1000);
-    turnTimers.set(socket.id, t);
+    if (!playerId) return;
+    this.scheduleTurn(room_id, playerId, seconds, socket);
   }
 
+  /** The durable deadline is the source of truth; the in-process timer is only a low-latency mirror on the legacy path. */
+  private scheduleTurn(room_id: string, playerId: string, seconds: number, socket?: Socket) {
+    if (socket?.id) clearTimer(socket.id);
+    void this.turnDeadlines.schedule(NAVAL, room_id, playerId, seconds);
+    if (socket?.id && !reliableCommands()) this.armLocalTimer(socket, room_id, playerId, seconds * 1000);
+  }
+
+  private armLocalTimer(socket: Socket, room_id: string, playerId: string, ms: number) {
+    clearTimer(socket.id);
+    turnTimers.set(socket.id, setTimeout(() => void this.executeNavalTurnTimeout(room_id, playerId), ms));
+  }
+
+  /**
+   * `deadlinePlayerId` is the player the expired deadline/timer was armed for. Only the persisted current shooter
+   * can lose on time; a deadline for anyone else is stale and is re-armed for the real shooter instead.
+   */
   @ReliableInternalAction()
-  private async executeNavalTurnTimeout(room_id: string, currentShooterId?: string): Promise<void> {
-    await this.turnDeadlines.cancel('naval-battle', room_id);
-    const room = await this.roomModel.findById(room_id);
-    if (!room || room.status !== 'started') return;
+  private async executeNavalTurnTimeout(room_id: string, deadlinePlayerId?: string): Promise<void> {
+    const room = await this.roomModel.findById(room_id).populate('game_id', 'turn_timer_seconds');
+    if (!room || room.status !== 'started') {
+      await this.turnDeadlines.cancel(NAVAL, room_id);
+      return;
+    }
 
-    const shooterId = currentShooterId || '';
-    const opponent = room.players.find((p: any) => p.playerId.toString() !== shooterId);
-    const winnerId = opponent?.playerId;
+    const shooterId = await this.currentShooterId(room);
+    if (!shooterId || !deadlinePlayerId || shooterId !== deadlinePlayerId) {
+      this.logger.warn(`[NavalBattle] Stale turn deadline ignored | room=${room_id} | deadlinePlayer=${deadlinePlayerId} | shooter=${shooterId}`);
+      if (shooterId) await this.turnDeadlines.schedule(NAVAL, room_id, shooterId, remainingTurnSeconds(room));
+      return;
+    }
+    // A legacy local timer can outlive its turn (e.g. hit → renewed deadline on another pod): the durable row decides.
+    const deadline = await this.readDeadline(room_id);
+    if (deadline && String(deadline.player_id) === shooterId
+      && new Date(deadline.expires_at).getTime() > Date.now() + EARLY_TIMEOUT_TOLERANCE_MS) return;
 
-    if (winnerId) {
-        room.status = 'finished'; room.winner = winnerId; room.winner_reason = 'timeout'; room.finished_at = new Date();
-        await room.save();
-        await this.tournamentMatchService?.tryCompleteFromFinishedRoom(
-          room,
-          winnerId.toString(),
-          'timeout',
-        );
-        const settlement = calculateWinnerSettlement(room.bet_amount, room.house_edge, room.players.length);
-        const displayPrize = settlement.netPrize;
-        await gameFinancialUpdate(this.userModel, 'updateOne', [{ _id: winnerId }, winnerBalanceUpdate(settlement)], room_id);
-        
-        const winnerUsername = await this.getCachedUsername(winnerId.toString());
-        const sockets = await this.server.in(room_id).fetchSockets();
-        for (const s of sockets) {
-          const sLang = this.getLang(s as unknown as Socket);
-          const socketPlayerId = (s as any).data.player_id;
-          const isWinner = socketPlayerId === winnerId.toString();
-          const sIsSpectator = (s as any).data.isSpectator || false;
-          durableEmit((s as unknown as Socket), 'naval-battle', {
-            success: true,
-            data: { gameEnded: true, outcome: isWinner ? 'win' : 'timeout_loss', youWon: isWinner && !sIsSpectator, winner: sIsSpectator ? winnerUsername : winnerId, reason: 'timeout', prize: isWinner ? displayPrize : 0, isSpectator: sIsSpectator },
-            messages: sIsSpectator ? [this.i18n.translate('ws.games.winsTimeout', sLang, { username: winnerUsername })] : [isWinner ? this.i18n.translate('ws.games.timeoutWin', sLang) : this.i18n.translate('ws.games.timeoutLoss', sLang)]
-          });
-        }
-        
-        const gameId = (room.game_id as any)?._id?.toString() || room.game_id?.toString();
-        if (gameId) this.roomsGateway.broadcastRoomUpdate(gameId, 'roomDeleted', { id: room_id });
-      }
+    await this.turnDeadlines.cancel(NAVAL, room_id);
+    const winnerId = room.players.find((p: any) => p.playerId.toString() !== shooterId)?.playerId;
+    if (!winnerId) return;
+
+    const finished = await this.roomModel.findOneAndUpdate(
+      { _id: room._id, status: 'started',
+        ...(room.current_shooter_id ? { current_shooter_id: new Types.ObjectId(shooterId) } : {}) },
+      { $set: { status: 'finished', winner: winnerId, winner_reason: 'timeout', finished_at: new Date() } },
+      { returnDocument: 'after' },
+    );
+    if (!finished) return;
+
+    await this.tournamentMatchService?.tryCompleteFromFinishedRoom(
+      finished,
+      winnerId.toString(),
+      'timeout',
+    );
+    const settlement = calculateWinnerSettlement(finished.bet_amount, finished.house_edge, finished.players.length);
+    const displayPrize = settlement.netPrize;
+    await gameFinancialUpdate(this.userModel, 'updateOne', [{ _id: winnerId }, winnerBalanceUpdate(settlement)], room_id);
+
+    const winnerUsername = await this.getCachedUsername(winnerId.toString());
+    const sockets = await this.server.in(room_id).fetchSockets();
+    for (const s of sockets) {
+      const sLang = this.getLang(s as unknown as Socket);
+      const socketPlayerId = (s as any).data.player_id;
+      const isWinner = socketPlayerId === winnerId.toString();
+      const sIsSpectator = (s as any).data.isSpectator || false;
+      durableEmit((s as unknown as Socket), 'naval-battle', {
+        success: true,
+        data: { gameEnded: true, outcome: isWinner ? 'win' : 'timeout_loss', youWon: isWinner && !sIsSpectator, winner: sIsSpectator ? winnerUsername : winnerId, reason: 'timeout', prize: isWinner ? displayPrize : 0, isSpectator: sIsSpectator },
+        messages: sIsSpectator ? [this.i18n.translate('ws.games.winsTimeout', sLang, { username: winnerUsername })] : [isWinner ? this.i18n.translate('ws.games.timeoutWin', sLang) : this.i18n.translate('ws.games.timeoutLoss', sLang)]
+      });
+    }
+
+    const gameId = (room.game_id as any)?._id?.toString() || room.game_id?.toString();
+    if (gameId) this.roomsGateway.broadcastRoomUpdate(gameId, 'roomDeleted', { id: room_id });
   }
 }

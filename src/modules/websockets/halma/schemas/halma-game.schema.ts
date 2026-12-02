@@ -30,6 +30,13 @@ export class HalmaGame {
   @Prop({ type: Boolean, default: false })
   must_end_turn: boolean;
 
+  /**
+   * Square of the piece mid jump-chain. While set, the only legal move is another
+   * jump by this piece (or `end_turn`). Cleared on `end_turn`.
+   */
+  @Prop({ type: MongooseSchema.Types.Mixed, default: null })
+  jumping_piece: { row: number; col: number } | null;
+
   @Prop({ type: Date, default: Date.now })
   turn_start_time: Date;
 }

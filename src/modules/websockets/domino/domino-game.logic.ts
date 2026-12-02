@@ -48,6 +48,41 @@ export const canPlayTile = (tile: Tile, openEnds: OpenEnds): boolean => {
 
 export const hasValidMoves = (hand: Tile[], openEnds: OpenEnds): boolean => hand.some(t => canPlayTile(t, openEnds));
 
+/**
+ * Mongo may hand back an unset `open_ends` subdocument as undefined, {} or
+ * with null fields. Normalise so `canPlayTile` treats an empty board correctly.
+ */
+export const normalizeOpenEnds = (openEnds: { left?: number | null; right?: number | null } | null | undefined): OpenEnds => {
+  const left = openEnds?.left;
+  const right = openEnds?.right;
+  if (left === undefined || left === null || right === undefined || right === null) return {};
+  return { left: Number(left), right: Number(right) };
+};
+
+/** A tile payload is exactly two integers in [0, 6]. */
+export const isValidTilePayload = (tile: unknown): tile is Tile =>
+  Array.isArray(tile) &&
+  tile.length === 2 &&
+  tile.every((v) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 6);
+
+export const isValidSide = (side: unknown): side is 'left' | 'right' => side === 'left' || side === 'right';
+
+export type TurnActionCheck = { allowed: true } | { allowed: false; reason: 'has_playable_tile' | 'boneyard_not_empty' | 'boneyard_empty' };
+
+/** Pass is only legal when the player holds no playable tile AND the boneyard is empty. */
+export const canPass = (hand: Tile[], openEnds: OpenEnds, boneyardCount: number): TurnActionCheck => {
+  if (hasValidMoves(hand, openEnds)) return { allowed: false, reason: 'has_playable_tile' };
+  if (boneyardCount > 0) return { allowed: false, reason: 'boneyard_not_empty' };
+  return { allowed: true };
+};
+
+/** Draw is only legal when the player holds no playable tile and the boneyard has tiles (matches the PWA UI). */
+export const canDraw = (hand: Tile[], openEnds: OpenEnds, boneyardCount: number): TurnActionCheck => {
+  if (boneyardCount <= 0) return { allowed: false, reason: 'boneyard_empty' };
+  if (hasValidMoves(hand, openEnds)) return { allowed: false, reason: 'has_playable_tile' };
+  return { allowed: true };
+};
+
 export const validateMove = (tile: Tile, side: 'left' | 'right', openEnds: OpenEnds): { valid: boolean; flippedTile: Tile; side: string } => {
   if (openEnds.left === undefined) return { valid: true, flippedTile: tile, side: 'left' };
   const [v1, v2] = tile;

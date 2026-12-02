@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Headers, Param, Post, UseGuards, ConflictException, Optional } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Param, Post, UseGuards, ConflictException, ForbiddenException, Optional } from '@nestjs/common';
 import { IsIn, IsMongoId, IsString, Length, Matches } from 'class-validator';
 import { InjectConnection } from '@nestjs/mongoose';
 import { ConfigService } from '@nestjs/config';
@@ -36,6 +36,10 @@ class Adjustment {
 }
 class ReconciliationRequest {
   @IsString() @Matches(/^[a-zA-Z0-9_-]{1,100}$/) providerId: string;
+  @IsString() @Length(10, 500) reason: string;
+  @IsString() @Matches(/^\d{6}$/) code: string;
+}
+class AmlAcknowledgement {
   @IsString() @Length(10, 500) reason: string;
   @IsString() @Matches(/^\d{6}$/) code: string;
 }
@@ -92,6 +96,34 @@ export class PaymentsAdminController {
   @Get('review') async list() {
     return this.db.collection('finance_orders').find({ status: { $in: ['review', 'uncertain', 'verification_delivery_failed'] } })
       .sort({ createdAt: 1 }).limit(100).toArray();
+  }
+  /**
+   * Credited deposits that took the player over the rolling 24h deposit limit (the player paid more than requested).
+   * The funds were credited; while a flag is unacknowledged the player's withdrawals go to manual review.
+   */
+  @Get('aml-flags') amlFlags() {
+    return this.db.collection('finance_orders').find({ kind: 'deposit', aml_flag: { $type: 'string' }, aml_acknowledged_at: null })
+      .sort({ aml_flagged_at: 1 }).limit(100).toArray();
+  }
+  @Post('aml-flags/:id/acknowledge') @RateLimit({ limit: 10, ttlMs: 60000 })
+  async acknowledgeAmlFlag(@CurrentUser() admin: JwtPayload, @Param() params: Params, @Body() body: AmlAcknowledgement, @Headers('idempotency-key') rawKey: string) {
+    const requestId = `admin:aml:${admin.id}:${idempotencyKey(rawKey)}`;
+    const hash = fingerprint({ orderId: params.id, reason: body.reason });
+    return this.ledger.transaction(async session => {
+      const previous = await this.db.collection('finance_admin_audit').findOne({ _id: requestId as any }, { session });
+      if (previous) {
+        if (previous.hash !== hash) throw new ConflictException('IDEMPOTENCY_CONFLICT');
+        return previous.result;
+      }
+      await this.consumeMfa(admin.id, body.code, session);
+      const updated = await this.db.collection('finance_orders').updateOne({ _id: new Types.ObjectId(params.id), kind: 'deposit',
+        aml_flag: { $type: 'string' }, aml_acknowledged_at: null },
+        { $set: { aml_acknowledged_at: new Date(), aml_acknowledged_by: admin.id, aml_acknowledged_reason: body.reason } }, { session });
+      if (!updated.modifiedCount) throw new ConflictException('AML_FLAG_NOT_OPEN');
+      const result = { id: params.id, acknowledged: true };
+      await this.db.collection('finance_admin_audit').insertOne({ _id: requestId as any, adminId: admin.id, orderId: params.id, hash, result, reason: body.reason, decision: 'acknowledge_aml_flag', createdAt: new Date() }, { session });
+      return result;
+    });
   }
   @Get('reconciliations') reconciliations() {
     return this.db.collection('finance_reconciliations').find({}).sort({ createdAt: -1 }).limit(30).toArray();
@@ -207,6 +239,7 @@ export class PaymentsAdminController {
         if (previous.hash !== hash) throw new ConflictException('IDEMPOTENCY_CONFLICT');
         return previous.result;
       }
+      await this.assertAdjustmentLimits(admin.id, amount, session);
       await this.consumeMfa(admin.id, body.code, session);
       const delta = new Decimal(amount).mul(body.direction === 'credit' ? 1 : -1);
       await this.ledger.post(requestId, [
@@ -214,9 +247,27 @@ export class PaymentsAdminController {
         { account: 'house:main', amount: delta.negated().toFixed(6) },
       ], session);
       const result = { userId: body.userId, amount, direction: body.direction };
-      await this.db.collection('finance_admin_audit').insertOne({ _id: requestId as any, adminId: admin.id, hash, result, reason: body.reason, createdAt: new Date() }, { session });
+      await this.db.collection('finance_admin_audit').insertOne({ _id: requestId as any, adminId: admin.id, hash, result, reason: body.reason, decision: 'adjustment', createdAt: new Date() }, { session });
       return result;
     });
+  }
+  /**
+   * Caps manual adjustments (credits and debits alike) per operation and per admin over a rolling 24 hours, so one
+   * compromised or careless admin session cannot move unbounded funds against house:main. A malformed cap refuses
+   * every adjustment.
+   */
+  private async assertAdjustmentLimits(adminId: string, amount: string, session: ClientSession) {
+    const policy = this.policy ?? new PaymentsPolicy(this.config, this.db);
+    const perOperation = policy.adminAdjustmentMax();
+    const daily = policy.adminAdjustmentDailyMax();
+    if (new Decimal(amount).gt(perOperation)) throw new ForbiddenException('ADJUSTMENT_LIMIT_EXCEEDED');
+    // Writing a per-admin document serializes this admin's concurrent adjustments, so two cannot both fit the total.
+    await this.db.collection('finance_admin_limits').updateOne({ _id: `adjustment:${adminId}` as any },
+      { $set: { lastAdjustmentAt: new Date() } }, { upsert: true, session });
+    const recent = await this.db.collection('finance_admin_audit').find({ adminId, _id: { $regex: /^admin:adjustment:/ } as any,
+      createdAt: { $gte: new Date(Date.now() - 86400000) } }, { session, projection: { 'result.amount': 1 } }).toArray();
+    const total = recent.reduce((sum, entry) => sum.plus(String(entry.result?.amount ?? '0')), new Decimal(0));
+    if (total.plus(amount).gt(daily)) throw new ForbiddenException('ADJUSTMENT_DAILY_LIMIT_EXCEEDED');
   }
 
 }

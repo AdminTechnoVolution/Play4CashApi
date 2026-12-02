@@ -365,12 +365,15 @@ export class PaymentsService implements OnModuleInit {
         ] }, { session }).toArray();
       const total = prior.reduce((sum, o) => sum.plus(o.amount), new Decimal(0));
       const evidence = await assertFinanceEligibility(this.db, userId, session);
-      const review = reviewRequired(order.amount, total.toFixed(6), evidence.risk === true);
+      // A credited deposit that broke the 24h deposit limit keeps every withdrawal in review until an admin acknowledges it.
+      const aml = !!await this.db.collection('finance_orders').findOne({ userId, kind: 'deposit',
+        aml_flag: { $type: 'string' }, aml_acknowledged_at: null }, { session, projection: { _id: 1 } });
+      const review = aml || reviewRequired(order.amount, total.toFixed(6), evidence.risk === true);
+      const reviewReason = review ? (evidence.risk ? 'risk' : aml ? 'aml' : 'limit') : null;
       await this.db.collection('finance_orders').updateOne({ _id: order._id }, { $set: {
-        status: review ? 'review' : 'reserved', reservedAt: new Date(),
-        reviewReason: review ? (evidence.risk ? 'risk' : 'limit') : null,
+        status: review ? 'review' : 'reserved', reservedAt: new Date(), reviewReason,
       } }, { session });
-      const result = JSON.parse(JSON.stringify(this.expose({ ...order, status: review ? 'review' : 'reserved', reviewReason: review ? (evidence.risk ? 'risk' : 'limit') : null })));
+      const result = JSON.parse(JSON.stringify(this.expose({ ...order, status: review ? 'review' : 'reserved', reviewReason })));
       const authorization = withdrawalAuthorization(order);
       await this.db.collection('finance_requests').insertOne({ _id: requestId as any, hash, result, authorization, authorizationHash: fingerprint(authorization), createdAt: new Date() }, { session });
       return result;

@@ -18,6 +18,16 @@ export const WITHDRAWAL_NETWORKS = new Set(['POLYGON']);
 /** The merchant's outcome wallet: every deposit is converted into it, and every payout is paid from it. */
 export const SETTLEMENT_CURRENCY = 'usdtmatic';
 
+/**
+ * A positive USDT limit read from configuration; blank means `fallback`. A malformed money limit must stop the
+ * operation it guards (fail closed), never silently remove the cap.
+ */
+export function usdtLimit(value: unknown, fallback: string, errorCode: string): string {
+  const raw = String(value ?? '').trim() || fallback;
+  if (!/^\d{1,12}(\.\d{1,6})?$/.test(raw) || !/[1-9]/.test(raw)) throw new ServiceUnavailableException(errorCode);
+  return money(raw);
+}
+
 @Injectable()
 export class PaymentsPolicy {
   constructor(private readonly config: ConfigService, @InjectConnection() private readonly db: Connection) {}
@@ -32,10 +42,15 @@ export class PaymentsPolicy {
   mode() { return nowPaymentsMode(key => this.config.get<string>(key)); }
   /** Rolling 24 hour deposit cap per player in USDT, from DEPOSIT_LIMIT_24H (default 1000). */
   depositLimit24h(): string {
-    const raw = String(this.config.get('DEPOSIT_LIMIT_24H') ?? '').trim() || '1000';
-    // A malformed money limit must stop deposits, never silently remove the cap.
-    if (!/^\d{1,12}(\.\d{1,6})?$/.test(raw) || !/[1-9]/.test(raw)) throw new ServiceUnavailableException('DEPOSIT_LIMIT_MISCONFIGURED');
-    return money(raw);
+    return usdtLimit(this.config.get('DEPOSIT_LIMIT_24H'), '1000', 'DEPOSIT_LIMIT_MISCONFIGURED');
+  }
+  /** Largest single manual adjustment an admin may post, from ADMIN_ADJUSTMENT_MAX_USDT (default 500). */
+  adminAdjustmentMax(): string {
+    return usdtLimit(this.config.get('ADMIN_ADJUSTMENT_MAX_USDT'), '500', 'ADJUSTMENT_LIMIT_MISCONFIGURED');
+  }
+  /** Rolling 24 hour total of manual adjustments per admin, from ADMIN_ADJUSTMENT_DAILY_MAX_USDT (default 2000). */
+  adminAdjustmentDailyMax(): string {
+    return usdtLimit(this.config.get('ADMIN_ADJUSTMENT_DAILY_MAX_USDT'), '2000', 'ADJUSTMENT_LIMIT_MISCONFIGURED');
   }
   async eligibility(userId: string) {
     return assertFinanceEligibility(this.db, userId);

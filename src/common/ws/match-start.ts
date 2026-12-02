@@ -50,7 +50,9 @@ export async function acknowledgeInitialState(db: Connection, namespace: string,
     const collection = GAME_COLLECTIONS[code];
     const game = collection ? await db.collection(collection).findOne({ room_id: room._id }, { session }) : null;
     if (collection && !game) throw new Error('INITIAL_GAME_STATE_MISSING');
+    // Naval Battle has no game collection: its persisted shooter (players[0] at start) owns the first deadline.
     const currentPlayer = game?.player_ids?.[game.current_player_index ?? 0]
+      ?? room.current_shooter_id
       ?? players[(game?.current_player ?? 1) - 1]?.playerId;
     if (!currentPlayer) throw new Error('INITIAL_PLAYER_MISSING');
     const timerSeconds = Number(room.turn_timer_seconds ?? catalog?.turn_timer_seconds ?? 30);

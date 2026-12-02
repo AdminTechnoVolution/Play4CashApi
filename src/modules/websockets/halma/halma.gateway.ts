@@ -19,7 +19,7 @@ import { applyWsAuth } from '../../../common/guards/ws-auth.middleware';
 import { REDIS_CLIENT } from '../../../common/redis/redis.module';
 import { RoomsGateway } from '../rooms/rooms.gateway';
 import { HalmaGame, HalmaGameDocument } from './schemas/halma-game.schema';
-import { createHalmaBoard, isValidStep, isValidJump, canJumpFurther, HalmaBoard, P1_NORMAL, P2_NORMAL, P1_KING, P2_KING, isOwner } from './halma-game.logic';
+import { createHalmaBoard, isValidStep, isValidJump, canJumpFurther, getJumpedSquare, isOwner, HalmaBoard, P1_NORMAL, P2_NORMAL, P1_KING, P2_KING } from './halma-game.logic';
 import { I18nService } from '../../../common/i18n/i18n.service';
 import { calculateWinnerSettlement, winnerDisplayedPrize, winnerBalanceUpdate } from '../../../common/utils/game-prize.util';
 import { TournamentMatchService } from '../../tournament/services/tournament-match.service';
@@ -273,6 +273,8 @@ export class HalmaGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
           this.startTimer(client, room_id, remaining);
         }
         return durableEmit(client, 'halma', { success: true, messages: [], data: {
+          // Mid-turn state (pending captures / mustEndTurn / continuingJump) so a reconnect resumes correctly.
+          ...(isMyTurn ? this.ownTurnState(game, playerNum as 1 | 2) : { pendingCaptures: game.pending_captures || [] }),
           board: game.board,
           yourTurn: isMyTurn, turnTimerSeconds: remaining,
           waitingForOpponent: false, isPlayerOne: playerNum === 1, gameStarted: true, youWon: false, isSpectator: false
@@ -382,7 +384,8 @@ export class HalmaGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
     const freshSockets = await this.server.in(room_id).fetchSockets();
     for (const s of freshSockets) {
       const sIsSpectator = (s as any).data.isSpectator || false;
-      const pNum = (s as any).data.playerNum || 1;
+      // Seat from the persisted players, not socket state; unseated/spectator sockets get 0.
+      const pNum = sIsSpectator ? 0 : this.seatOf({ player1_id: p1id, player2_id: p2id }, (s as any).data?.player_id);
       const isTurn = pNum === 1;
       const sLang = this.getLang(s as unknown as Socket);
       durableEmit((s as unknown as Socket), 'halma', {
@@ -399,25 +402,72 @@ export class HalmaGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
     if (gId) this.roomsGateway.broadcastRoomUpdate(gId, 'roomUpdated', populated);
   }
 
+  /**
+   * Seat (1 | 2) of a user in a game, resolved from the persisted game players and the
+   * JWT-bound `player_id`. Never trusts `client.data.playerNum` (only set by `join`, so a
+   * fresh socket that skips `join` would otherwise default to player 1). 0 = not seated.
+   */
+  private seatOf(game: { player1_id?: any; player2_id?: any } | null | undefined, playerId: unknown): 0 | 1 | 2 {
+    if (!game || typeof playerId !== 'string' || !playerId) return 0;
+    if (game.player1_id && game.player1_id.toString() === playerId) return 1;
+    if (game.player2_id && game.player2_id.toString() === playerId) return 2;
+    return 0;
+  }
+
+  /** Seat of a connected socket (spectators are never seated). */
+  private socketSeat(socket: any, game: { player1_id?: any; player2_id?: any } | null | undefined): 0 | 1 | 2 {
+    if (socket?.data?.isSpectator) return 0;
+    return this.seatOf(game, socket?.data?.player_id);
+  }
+
+  private turnSecondsRemaining(game: HalmaGameDocument): number {
+    const started = game.turn_start_time ? new Date(game.turn_start_time).getTime() : Date.now();
+    return Math.max(0, 30 - Math.floor((Date.now() - started) / 1000));
+  }
+
+  /**
+   * Authoritative mid-turn state for the player whose turn it is. Attached to rejections so the
+   * PWA (which treats any payload with a board as a sync) restores the correct turn UI instead
+   * of flipping to "opponent's turn" or staying stuck on a pending move.
+   */
+  private ownTurnState(game: HalmaGameDocument, playerNum: 1 | 2): Record<string, unknown> {
+    const data: Record<string, unknown> = {
+      board: game.board,
+      pendingCaptures: game.pending_captures || [],
+      yourTurn: true,
+      turnTimerSeconds: this.turnSecondsRemaining(game),
+      outcome: '',
+      isPlayerOne: playerNum === 1,
+      isSpectator: false,
+    };
+    if (game.jumping_piece) {
+      data.continuingJump = true;
+      data.jumpingPiece = { row: game.jumping_piece.row, col: game.jumping_piece.col };
+    } else if (game.must_end_turn) {
+      data.mustEndTurn = true;
+    }
+    return data;
+  }
+
   @SubscribeMessage('move')
   @ReliableAction()
   async handleMove(@ConnectedSocket() client: Socket, @MessageBody() payload: any) {
     const lang = this.getLang(client);
     if (client.data.isSpectator) return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.spectatorActionDenied', lang)] });
     this.logger.log(`[Halma] ♟ Move received | room=${payload?.room_id} | player=${client.data.player_id}`);
-    const room_id = payload.room_id || client.data.room_id;
-    let { move } = payload;
+    const room_id = payload?.room_id || client.data.room_id;
+    let move = payload?.move;
     const player_id = client.data.player_id;
 
     // Support flattened payload structure (compatibility with frontend)
-    if (!move && payload.from_row !== undefined && payload.from_col !== undefined) {
+    if (!move && payload?.from_row !== undefined && payload?.from_col !== undefined) {
       move = {
         from: [Number(payload.from_row), Number(payload.from_col)],
         to: [Number(payload.to_row), Number(payload.to_col)]
       };
     }
 
-    if (!room_id || !move) {
+    if (!room_id || !move || !Types.ObjectId.isValid(String(room_id))) {
       this.logger.warn(`[Halma] ❌ Invalid move payload (missing room_id or move) | player=${player_id} | payload=${JSON.stringify(payload)} | socketRoom=${client.data.room_id}`);
       return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.invalidMove', lang)] });
     }
@@ -425,26 +475,61 @@ export class HalmaGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
     const game = await this.halmaModel.findOne({ room_id: new Types.ObjectId(room_id) });
     if (!game) return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.gameNotFound', lang)] });
 
-    const playerNum = client.data.playerNum || 1;
+    // Authority: seat comes from the persisted game + JWT player_id, never from socket state.
+    const playerNum = this.seatOf(game, player_id);
+    if (playerNum === 0) {
+      this.logger.warn(`[Halma] ❌ Move from non-seated player | room=${room_id} | player=${player_id}`);
+      return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.notInRoom', lang)] });
+    }
+
+    const room = await this.roomModel.findById(room_id);
+    if (!room || room.status !== 'started') {
+      return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.roomInactive', lang)] });
+    }
+
     if (game.current_player !== playerNum) return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.notYourTurn', lang)] });
+
+    // One move per turn: after a step (or a finished jump chain) only `end_turn` is accepted.
+    if (game.must_end_turn) {
+      return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.moveAcceptedEndTurn', lang)], data: this.ownTurnState(game, playerNum) });
+    }
 
     const { from, to } = move;
     if (!from || !to || !Array.isArray(from) || !Array.isArray(to)) {
       this.logger.warn(`[Halma] ❌ Invalid move coordinates | player=${player_id} | move=${JSON.stringify(move)}`);
-      return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.invalidMove', lang)] });
+      return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.invalidMove', lang)], data: this.ownTurnState(game, playerNum) });
     }
 
     const board = game.board as HalmaBoard;
-    const [fr, fc] = [from[0], from[1]];
-    const [tr, tc] = [to[0], to[1]];
+    const [fr, fc] = [Number(from[0]), Number(from[1])];
+    const [tr, tc] = [Number(to[0]), Number(to[1])];
+    const pendingBefore = (game.pending_captures || []) as [number, number][];
 
-    const isStep = isValidStep(board, fr, fc, tr, tc, playerNum);
-    const isJump = isValidJump(board, fr, fc, tr, tc);
+    const chainPiece = game.jumping_piece;
+    let isStep: boolean;
+    let isJump: boolean;
+    if (chainPiece) {
+      // Mid-chain: only another jump by the same piece is allowed.
+      isStep = false;
+      isJump = fr === chainPiece.row && fc === chainPiece.col
+        && isValidJump(board, fr, fc, tr, tc, playerNum, pendingBefore);
+      if (!isJump) {
+        this.logger.warn(`[Halma] ❌ Illegal chain move | player=${player_id} | pNum=${playerNum} | chainPiece=[${chainPiece.row},${chainPiece.col}] | from=[${fr},${fc}] | to=[${tr},${tc}]`);
+        return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.canJumpAgain', lang)], data: this.ownTurnState(game, playerNum) });
+      }
+    } else {
+      isStep = isValidStep(board, fr, fc, tr, tc, playerNum);
+      isJump = !isStep && isValidJump(board, fr, fc, tr, tc, playerNum, pendingBefore);
+    }
 
     if (!isStep && !isJump) {
       this.logger.warn(`[Halma] ❌ Illegal move (isStep=${isStep}, isJump=${isJump}) | player=${player_id} | pNum=${playerNum} | from=[${fr},${fc}] | to=[${tr},${tc}]`);
-      return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.invalidMove', lang)], data: { board } });
+      return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.invalidMove', lang)], data: this.ownTurnState(game, playerNum) });
     }
+
+    // Captured square must be computed before the board is mutated. Hops over own pieces capture nothing.
+    const jumped = isJump ? getJumpedSquare(board, fr, fc, tr, tc) : null;
+    const captured = jumped && !isOwner(board[jumped[0]][jumped[1]], playerNum) ? jumped : null;
 
     // Execute Move
     board[tr][tc] = board[fr][fc];
@@ -457,43 +542,27 @@ export class HalmaGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       board[tr][tc] = P2_KING;
     }
 
-    // 2. Chain check
-    const chainPossible = isJump && canJumpFurther(board, tr, tc);
+    // 2. Capture logic (isValidJump guarantees an opponent `captured` piece is not yet pending).
+    const pendingCaptures: [number, number][] = [...pendingBefore];
+    if (captured) pendingCaptures.push([captured[0], captured[1]]);
 
-    // 3. Capture logic
-    if (isJump) {
-      const dr = tr - fr;
-      const dc = tc - fc;
-      const absDr = Math.abs(dr);
-      const unitR = dr / absDr;
-      const unitC = dc / absDr;
-
-      let midR = -1;
-      let midC = -1;
-      for (let i = 1; i < absDr; i++) {
-        const rr = fr + i * unitR;
-        const cc = fc + i * unitC;
-        if (board[rr][cc] !== 0) {
-          midR = rr;
-          midC = cc;
-          break;
-        }
-      }
-
-      if (midR !== -1) {
-        const jumpedPiece = board[midR][midC];
-        const isOpponenPiece = (playerNum === 1 && (jumpedPiece === P2_NORMAL || jumpedPiece === P2_KING)) ||
-                               (playerNum === 2 && (jumpedPiece === P1_NORMAL || jumpedPiece === P1_KING));
-        if (isOpponenPiece) {
-          const idx = game.pending_captures.findIndex(([pr, pc]) => pr === midR && pc === midC);
-          if (idx !== -1) game.pending_captures.splice(idx, 1);
-          else game.pending_captures.push([midR, midC]);
-        }
-      }
-    }
+    // 3. Chain check (pending captures cannot be jumped again)
+    const chainPossible = isJump && canJumpFurther(board, tr, tc, pendingCaptures);
 
     game.board = board;
     game.markModified('board');
+    game.pending_captures = pendingCaptures;
+    game.markModified('pending_captures');
+    if (chainPossible) {
+      game.jumping_piece = { row: tr, col: tc };
+      game.must_end_turn = false;
+      // Do not extend the turn clock per chain jump: with own-piece hops a chain can cycle
+      // indefinitely, which would let the mover stall the opponent forever.
+    } else {
+      game.jumping_piece = null;
+      game.must_end_turn = true;
+    }
+    game.markModified('jumping_piece');
     await game.save();
 
     await this.roomModel.updateOne(
@@ -501,25 +570,17 @@ export class HalmaGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       { $push: { 'players.$.moves': { data: { from, to, type: 'move' } } } }
     );
 
-    const now = new Date();
-    const elapsed = Math.floor((now.getTime() - game.turn_start_time.getTime()) / 1000);
-    let remaining = Math.max(0, 30 - elapsed);
+    const remaining = this.turnSecondsRemaining(game);
 
     const sockets = await this.server.in(room_id).fetchSockets();
-    const pendingCaptures = game.pending_captures || [];
 
     if (chainPossible) {
-      game.turn_start_time = new Date();
-      remaining = 30;
-      await game.save();
       durableEmit(client, 'halma', {
         success: true,
         data: { board, pendingCaptures, yourTurn: true, turnTimerSeconds: remaining, outcome: '', isPlayerOne: playerNum === 1, continuingJump: true, jumpingPiece: { row: tr, col: tc }, isSpectator: false },
         messages: [this.i18n.translate('ws.games.canJumpAgain', lang)]
       });
     } else {
-      game.must_end_turn = true;
-      await game.save();
       durableEmit(client, 'halma', {
         success: true,
         data: { board, pendingCaptures, yourTurn: true, turnTimerSeconds: remaining, outcome: '', isPlayerOne: playerNum === 1, mustEndTurn: true, isSpectator: false },
@@ -539,7 +600,7 @@ export class HalmaGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
       if (s.id === client.id) continue;
       const sIsSpectator = (s as any).data.isSpectator || false;
       const sLang = this.getLang(s as unknown as Socket);
-      const sData: any = { board, pendingCaptures, yourTurn: false, turnTimerSeconds: remaining, outcome: '', isPlayerOne: (s as any).data.playerNum === 1, isSpectator: sIsSpectator };
+      const sData: any = { board, pendingCaptures, yourTurn: false, turnTimerSeconds: remaining, outcome: '', isPlayerOne: this.socketSeat(s, game) === 1, isSpectator: sIsSpectator };
       if (sIsSpectator) {
         sData.player1 = p1Name;
         sData.player2 = p2Name;
@@ -561,11 +622,27 @@ export class HalmaGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
   @ReliableAction()
   async handleEndTurn(@ConnectedSocket() client: Socket, @MessageBody() payload: { room_id: string }) {
     const lang = this.getLang(client);
-    const room_id = payload.room_id || client.data.room_id;
-    if (!room_id) return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.invalidMove', lang)] });
+    if (client.data.isSpectator) return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.spectatorActionDenied', lang)] });
+    const room_id = payload?.room_id || client.data.room_id;
+    if (!room_id || !Types.ObjectId.isValid(String(room_id))) return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.invalidMove', lang)] });
     const game = await this.halmaModel.findOne({ room_id: new Types.ObjectId(room_id) });
-    const playerNum = client.data.playerNum || 1;
-    if (!game || game.current_player !== playerNum) return;
+    if (!game) return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.gameNotFound', lang)] });
+    // Authority: seat comes from the persisted game + JWT player_id, never from socket state.
+    const playerNum = this.seatOf(game, client.data.player_id);
+    if (playerNum === 0) {
+      this.logger.warn(`[Halma] ❌ end_turn from non-seated player | room=${room_id} | player=${client.data.player_id}`);
+      return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.notInRoom', lang)] });
+    }
+    if (game.current_player !== playerNum) return;
+    const activeRoom = await this.roomModel.findById(room_id);
+    if (!activeRoom || activeRoom.status !== 'started') {
+      return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.roomInactive', lang)] });
+    }
+    // No free passes: a turn can only be ended after at least one move (a step, a finished
+    // jump chain, or a jump chain the player chooses to stop).
+    if (!game.must_end_turn && !game.jumping_piece) {
+      return durableEmit(client, 'halma', { success: false, messages: [this.i18n.translate('ws.games.invalidMove', lang)], data: this.ownTurnState(game, playerNum) });
+    }
 
     // 1. Finalize Captures
     if (game.pending_captures && game.pending_captures.length > 0) {
@@ -579,6 +656,8 @@ export class HalmaGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
     game.current_player = (playerNum === 1 ? 2 : 1) as 1 | 2;
     game.turn_start_time = new Date();
     game.must_end_turn = false;
+    game.jumping_piece = null;
+    game.markModified('jumping_piece');
     await game.save();
 
     await this.roomModel.updateOne(
@@ -588,7 +667,7 @@ export class HalmaGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
 
     const timerSec = 30;
     const sockets = await this.server.in(room_id).fetchSockets();
-    const opponent = sockets.find(s => (s as any).data.playerNum === game.current_player);
+    const opponent = sockets.find(s => this.socketSeat(s, game) === game.current_player);
 
     clearTimer(client.id);
     if (opponent) {
@@ -653,7 +732,7 @@ export class HalmaGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
 
         for (const s of sockets) {
           const sIsSpectator = (s as any).data.isSpectator || false;
-          const isWinner = (s as any).data.playerNum === (automatedWinner === 1 ? 1 : 2);
+          const isWinner = this.socketSeat(s, game) === automatedWinner;
           const sLang = this.getLang(s as unknown as Socket);
 
           const sData: any = {
@@ -679,7 +758,7 @@ export class HalmaGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
     const p2NameUser = await this.getCachedUsername(game.player2_id.toString());
 
     for (const s of sockets) {
-      const sPNum = (s as any).data.playerNum || 2;
+      const sPNum = this.socketSeat(s, game);
       const sIsSpectator = (s as any).data.isSpectator || false;
       const isMyTurn = sIsSpectator ? false : sPNum === game.current_player;
       const sLang = this.getLang(s as unknown as Socket);
@@ -738,7 +817,7 @@ export class HalmaGateway implements OnGatewayInit, OnGatewayConnection, OnGatew
         const winnerUsername = await this.getCachedUsername(winnerId.toString());
         for (const s of sockets) {
           const sIsSpectator = (s as any).data.isSpectator || false;
-          const isWinnerFound = (s as any).data.playerNum === winnerNum;
+          const isWinnerFound = this.socketSeat(s, game) === winnerNum;
           const sLang = this.getLang(s as unknown as Socket);
 
           durableEmit((s as unknown as Socket), 'halma', {

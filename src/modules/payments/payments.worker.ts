@@ -13,7 +13,7 @@ import { assertWithdrawalAuthorization, withdrawalAuthorization } from './withdr
 import { fingerprint } from './canonical';
 import { settleGameRoom } from './game-finance';
 import { totp } from './totp';
-import { DEFAULT_USDT_NETWORKS } from './payments-policy.service';
+import { DEFAULT_USDT_NETWORKS, PaymentsPolicy } from './payments-policy.service';
 
 // NOWPayments settles every payment into the merchant's payout currency (e.g. USDTBSC deposits into USDTMATIC).
 // The ledger holds one USDT balance, so any USDT network is an acceptable settlement; nothing else is ever credited.
@@ -173,7 +173,9 @@ export class PaymentsWorker {
     }
     if (!USDT_SETTLEMENTS.has(String(payment.outcome_currency).toLowerCase())) throw new Error('SETTLEMENT_CURRENCY_MISMATCH');
     const settled = positiveMoney(String(payment.outcome_amount));
+    let limitBreach: string | null = null;
     await this.ledger.transaction(async session => {
+      limitBreach = null;
       const current = await this.db.collection('finance_orders').findOne({ _id: order._id }, { session });
       if (!current) throw new Error('ORDER_NOT_FOUND');
       if (current.status === 'review') return;
@@ -194,7 +196,23 @@ export class PaymentsWorker {
         confirmedAt: current.confirmedAt ?? new Date(), providerStatus: payment.payment_status,
         amountRelation: new Decimal(payment.actually_paid).cmp(payment.pay_amount),
       } }, { session });
+      if (current.aml_flag) return;
+      // The limit is checked on the requested amount, but the ledger credits what actually settled: a player can request
+      // 10 and send far more. Arrived funds are still credited; the order is flagged for AML review instead.
+      const since = new Date(Date.now() - 86400000);
+      const others = await this.db.collection('finance_orders').find({ userId: order.userId, kind: 'deposit', status: 'confirmed',
+        confirmedAt: { $gte: since }, _id: { $ne: order._id } }, { session, projection: { credited: 1 } }).toArray();
+      const total = others.reduce((sum, o) => sum.plus(String(o.credited ?? '0')), new Decimal(settled));
+      let limit: string | null = null;
+      try { limit = new PaymentsPolicy(this.config, this.db).depositLimit24h(); } catch { limit = null; }
+      // A malformed limit cannot prove the credit is within bounds, so it is flagged too (fail closed).
+      if (limit !== null && !total.gt(limit)) return;
+      await this.db.collection('finance_orders').updateOne({ _id: order._id }, { $set: {
+        aml_flag: 'deposit_limit_exceeded', aml_flagged_at: new Date(), aml_credited_24h: total.toFixed(6), aml_limit_24h: limit,
+      } }, { session });
+      limitBreach = `total=${total.toFixed(6)} limit=${limit ?? 'misconfigured'}`;
     });
+    if (limitBreach) this.logger.warn(`event=deposit_limit_exceeded_on_credit id=${order._id} user=${order.userId} ${limitBreach}`);
   }
 
   async resolveUncertain(request: any) {
@@ -204,8 +222,18 @@ export class PaymentsWorker {
       return;
     }
     if (request.type === 'absence') return this.proveWithdrawalAbsence(request, order);
-    const result = order.kind === 'deposit' ? await this.provider.deposit(request.providerId)
-      : await this.provider.payout(request.providerId, await this.provider.authenticate());
+    let result: any;
+    try {
+      result = order.kind === 'deposit' ? await this.provider.deposit(request.providerId)
+        : await this.provider.payout(request.providerId, await this.provider.authenticate());
+    } catch (error) {
+      // An explicit 404 means the typed identifier is not one of this account's operations: close the request
+      // instead of retrying it forever. The order itself is untouched.
+      if (!(error instanceof NowPaymentsRejectedError) || error.providerStatus !== 404) throw error;
+      await this.db.collection('finance_resolution_requests').updateOne({ _id: request._id, status: 'pending' },
+        { $set: { status: 'rejected', reasonCode: 'PROVIDER_ID_NOT_FOUND', completedAt: new Date() } });
+      return;
+    }
     // Address and amount alone are insufficient: a different payout could have the same values.
     const identityMatches = order.kind === 'deposit'
       ? String(result.payment_id) === request.providerId && result.order_id === String(order._id) && result.pay_currency === order.currency

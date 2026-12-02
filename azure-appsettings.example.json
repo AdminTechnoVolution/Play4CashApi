@@ -178,5 +178,15 @@
     "name": "FINANCE_ADMIN_TOTP_SECRETS",
     "value": "",
     "slotSetting": false
+  },
+  {
+    "name": "ADMIN_ADJUSTMENT_MAX_USDT",
+    "value": "500",
+    "slotSetting": false
+  },
+  {
+    "name": "ADMIN_ADJUSTMENT_DAILY_MAX_USDT",
+    "value": "2000",
+    "slotSetting": false
   }
 ]
