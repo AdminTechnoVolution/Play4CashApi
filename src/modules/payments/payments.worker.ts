@@ -238,7 +238,9 @@ export class PaymentsWorker {
     const identityMatches = order.kind === 'deposit'
       ? String(result.payment_id) === request.providerId && result.order_id === String(order._id) && result.pay_currency === order.currency
       : String(result.id) === request.providerId && result.unique_external_id === String(order._id)
-        && result.currency === order.currency && result.address === order.address && new Decimal(String(result.amount)).eq(order.net);
+        && String(result.currency ?? '').toLowerCase() === String(order.currency ?? '').toLowerCase()
+        && String(result.address ?? '').toLowerCase() === String(order.address ?? '').toLowerCase()
+        && new Decimal(String(result.amount)).eq(order.net);
     if (!identityMatches) {
       await this.db.collection('finance_resolution_requests').updateOne({ _id: request._id, status: 'pending' },
         { $set: { status: 'rejected', reasonCode: 'PROVIDER_IDENTITY_NOT_PROVEN', completedAt: new Date() } });

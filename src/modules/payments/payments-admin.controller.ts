@@ -94,8 +94,19 @@ export class PaymentsAdminController {
     };
   }
   @Get('review') async list() {
-    return this.db.collection('finance_orders').find({ status: { $in: ['review', 'uncertain', 'verification_delivery_failed'] } })
-      .sort({ createdAt: 1 }).limit(100).toArray();
+    // Withdrawals normally pass through submitting/verification_pending/processing in seconds. When one stays there
+    // (e.g. a verify that never confirmed, or a reconciliation that keeps failing) nothing else surfaces it: it is
+    // not in the manual-action statuses, so it is invisible to admins while the reserve stays held. Flag such a
+    // withdrawal once it is older than the threshold, so genuinely stuck payouts become visible without drowning the
+    // panel in normal in-flight ones.
+    const minutes = Number(this.config.get('PAYMENTS_STUCK_WITHDRAWAL_MINUTES'));
+    const stuckBefore = new Date(Date.now() - (Number.isFinite(minutes) && minutes > 0 ? minutes : 15) * 60000);
+    return this.db.collection('finance_orders').find({
+      $or: [
+        { status: { $in: ['review', 'uncertain', 'verification_delivery_failed'] } },
+        { kind: 'withdrawal', status: { $in: ['submitting', 'verification_pending', 'processing'] }, submittedAt: { $lt: stuckBefore } },
+      ],
+    }).sort({ createdAt: 1 }).limit(100).toArray();
   }
   /**
    * Credited deposits that took the player over the rolling 24h deposit limit (the player paid more than requested).

@@ -81,6 +81,18 @@ suite('MongoDB financial transactions and restart recovery', () => {
     expect((await ledger.balances(userId)).available).toBe('90.000000');
     expect(await db.collection('finance_admin_audit').countDocuments({})).toBe(1);
   });
+  it('surfaces a withdrawal stuck in-flight past the threshold in the review list, but not a fresh one', async () => {
+    const admin = new PaymentsAdminController(db, config, ledger);
+    const old = new Date(Date.now() - 3600_000);
+    const fresh = new Date();
+    await db.collection('finance_orders').insertMany([
+      { _id: new Types.ObjectId(), userId, kind: 'withdrawal', key: randomUUID(), amount: '5', net: '5', fee: '0', currency: 'usdtmatic', network: 'POLYGON', address: '0xAbC', status: 'verification_pending', providerId: 'stuck-old', submittedAt: old, createdAt: old },
+      { _id: new Types.ObjectId(), userId, kind: 'withdrawal', key: randomUUID(), amount: '5', net: '5', fee: '0', currency: 'usdtmatic', network: 'POLYGON', address: '0xAbC', status: 'processing', providerId: 'inflight-fresh', submittedAt: fresh, createdAt: fresh },
+    ]);
+    const surfaced = (await admin.list()).map((o: any) => o.providerId);
+    expect(surfaced).toContain('stuck-old');
+    expect(surfaced).not.toContain('inflight-fresh');
+  });
   async function fundHouse(amount: string) {
     await ledger.transaction(s => ledger.post('test:house-opening', [
       { account: 'external:opening', amount: `-${amount}` }, { account: 'house:main', amount },
