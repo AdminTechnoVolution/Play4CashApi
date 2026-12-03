@@ -1,0 +1,13 @@
+{
+  "name": "play4cash-security-harness",
+  "private": true,
+  "type": "module",
+  "version": "1.0.0",
+  "description": "Detection-only adversarial test harness for Play4Cash (pre-production).",
+  "scripts": {
+    "start": "node run.mjs"
+  },
+  "dependencies": {
+    "socket.io-client": "^4.8.3"
+  }
+}

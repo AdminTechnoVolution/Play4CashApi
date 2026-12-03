@@ -81,6 +81,7 @@ export class AuthController {
     return { success: true, messages: [message], data: null };
   }
 
+  @RateLimit({ limit: 40, ttlMs: 900_000 })
   @Public()
   @Post('login/refresh')
   @HttpCode(HttpStatus.OK)
