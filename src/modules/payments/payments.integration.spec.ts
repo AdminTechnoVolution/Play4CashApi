@@ -682,6 +682,22 @@ suite('MongoDB financial transactions and restart recovery', () => {
     expect((await db.collection('finance_orders').findOne({ _id: order._id }))?.status).toBe('confirmed');
     expect(await ledger.balances(userId)).toMatchObject({ available: '89.000000', reserved: '0.000000' });
   });
+  it('settles a finished payout when the provider omits the amount field (id/address/currency still match)', async () => {
+    await fund('100');
+    const checksum = '0x7067B1Fc6A5af4A6E6D9138D93c520909781F8d3';
+    const order: any = { _id: new Types.ObjectId(), userId, kind: 'withdrawal', key: 'withdraw-noamount-key', amount: '11.000000',
+      fee: '1.000000', net: '10.000000', currency: 'usdtmatic', address: checksum, status: 'processing', providerId: 'payout-noamt' };
+    await db.collection('finance_orders').insertOne(order);
+    await ledger.transaction(s => ledger.post(`withdrawal:reserve:${order._id}`, [
+      { account: `user:${userId}:available`, amount: '-11' }, { account: `user:${userId}:withdrawals`, amount: '11' },
+    ], s));
+    await sealWithdrawal(order);
+    // No `amount` key at all — must not crash with a Decimal(undefined) and must still settle.
+    provider.payout.mockResolvedValue({ id: 'payout-noamt', currency: 'usdtmatic', address: checksum.toLowerCase(), status: 'finished' });
+    await Promise.all(Array.from({ length: 5 }, () => worker.reconcileWithdrawal(order)));
+    expect((await db.collection('finance_orders').findOne({ _id: order._id }))?.status).toBe('confirmed');
+    expect(await ledger.balances(userId)).toMatchObject({ available: '89.000000', reserved: '0.000000' });
+  });
   it.each(['timeout', 'rejected'])('retains payout IDs when verification returns %s instead of refunding an accepted batch', async failure => {
     await fund('100');
     const order: any = { _id: new Types.ObjectId(), userId, kind: 'withdrawal', key: 'verify-failed-key',

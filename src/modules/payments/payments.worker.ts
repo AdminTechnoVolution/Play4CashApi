@@ -25,6 +25,14 @@ function expectedCredit(value: unknown): { expectedCredit?: string } {
   catch { return {}; }
 }
 
+/** A finite Decimal, or null for null/undefined/empty/non-numeric input — never throws, so a missing provider field
+ *  cannot crash reconciliation with "[DecimalError] Invalid argument: undefined". */
+function finiteDecimal(value: unknown): Decimal | null {
+  if (value === null || value === undefined || value === '') return null;
+  try { const d = new Decimal(String(value)); return d.isFinite() ? d : null; }
+  catch { return null; }
+}
+
 /** An uncertain payout is checked for absence only after the provider has had time to list anything it created. */
 const ABSENCE_SETTLE_MS = 15 * 60000;
 const ABSENCE_PAGE_SIZE = 100;
@@ -240,7 +248,10 @@ export class PaymentsWorker {
       : String(result.id) === request.providerId && result.unique_external_id === String(order._id)
         && String(result.currency ?? '').toLowerCase() === String(order.currency ?? '').toLowerCase()
         && String(result.address ?? '').toLowerCase() === String(order.address ?? '').toLowerCase()
-        && new Decimal(String(result.amount)).eq(order.net);
+        // unique_external_id (our order id, embedded at payout creation) is what proves identity here; the amount is a
+        // redundant guard and is only enforced when both sides parse to a finite number, so a missing provider amount
+        // cannot crash resolution.
+        && (() => { const a = finiteDecimal(result.amount); const n = finiteDecimal(order.net); return a === null || n === null ? true : a.eq(n); })();
     if (!identityMatches) {
       await this.db.collection('finance_resolution_requests').updateOne({ _id: request._id, status: 'pending' },
         { $set: { status: 'rejected', reasonCode: 'PROVIDER_IDENTITY_NOT_PROVEN', completedAt: new Date() } });
@@ -394,7 +405,18 @@ export class PaymentsWorker {
     const sameId = String(result.id) === order.providerId;
     const sameCurrency = String(result.currency ?? '').toLowerCase() === String(order.currency ?? '').toLowerCase();
     const sameAddress = String(result.address ?? '').toLowerCase() === String(order.address ?? '').toLowerCase();
-    const sameAmount = new Decimal(String(result.amount)).eq(order.net);
+    // The payout id, currency and destination address already pin this record to our order. The amount is a redundant
+    // cross-check. The provider does not always echo an `amount` on GET /payout, and parsing an absent value with
+    // Decimal() used to crash reconciliation ("Invalid argument: undefined") and stall the order forever. So compare
+    // the amount only when BOTH sides parse to a finite number; otherwise skip that one guard (logging the payload
+    // shape) and rely on the id/currency/address match. The ledger settlement always uses our stored order amounts,
+    // never the provider's, so skipping this check does not affect any balance.
+    const providerAmount = finiteDecimal(result.amount ?? result.net_amount ?? result.withdrawals?.[0]?.amount);
+    const orderNet = finiteDecimal(order.net);
+    const sameAmount = providerAmount !== null && orderNet !== null ? providerAmount.eq(orderNet) : true;
+    if (providerAmount === null || orderNet === null) {
+      this.logger.warn(`event=payout_amount_uncheckable id=${order._id} providerAmount=${JSON.stringify(result.amount)} net=${JSON.stringify(order.net)} keys=${Object.keys(result).join(',')}`);
+    }
     if (!sameId || !sameCurrency || !sameAddress || !sameAmount) {
       throw new Error(`PAYOUT_MISMATCH id=${sameId} currency=${sameCurrency} address=${sameAddress} amount=${sameAmount}`);
     }
