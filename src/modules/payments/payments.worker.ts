@@ -33,6 +33,15 @@ function finiteDecimal(value: unknown): Decimal | null {
   catch { return null; }
 }
 
+/** The one withdrawal in a provider payout response that is ours. GET /payout/{id} may return the single payout
+ *  object OR a batch wrapper { id: <batchId>, withdrawals: [ ... ] }; identity must come from the matching
+ *  withdrawal, never from the batch envelope (whose top-level id/currency/address belong to the batch). Matches by
+ *  the payout id we stored, or by our order id echoed back as unique_external_id. Null when none matches. */
+function ourPayout(result: any, providerId: string, orderId: string): any | null {
+  const list = Array.isArray(result?.withdrawals) && result.withdrawals.length ? result.withdrawals : [result];
+  return list.find((w: any) => w && (String(w.id) === String(providerId) || String(w.unique_external_id) === String(orderId))) ?? null;
+}
+
 /** An uncertain payout is checked for absence only after the provider has had time to list anything it created. */
 const ABSENCE_SETTLE_MS = 15 * 60000;
 const ABSENCE_PAGE_SIZE = 100;
@@ -242,16 +251,18 @@ export class PaymentsWorker {
         { $set: { status: 'rejected', reasonCode: 'PROVIDER_ID_NOT_FOUND', completedAt: new Date() } });
       return;
     }
-    // Address and amount alone are insufficient: a different payout could have the same values.
+    // Address and amount alone are insufficient: a different payout could have the same values. For a withdrawal,
+    // take the matching withdrawal out of a possible batch wrapper (see ourPayout) before proving identity.
+    const payout = order.kind === 'withdrawal' ? ourPayout(result, request.providerId, String(order._id)) : null;
     const identityMatches = order.kind === 'deposit'
       ? String(result.payment_id) === request.providerId && result.order_id === String(order._id) && result.pay_currency === order.currency
-      : String(result.id) === request.providerId && result.unique_external_id === String(order._id)
-        && String(result.currency ?? '').toLowerCase() === String(order.currency ?? '').toLowerCase()
-        && String(result.address ?? '').toLowerCase() === String(order.address ?? '').toLowerCase()
+      : !!payout && String(payout.unique_external_id ?? '') === String(order._id)
+        && String(payout.currency ?? '').toLowerCase() === String(order.currency ?? '').toLowerCase()
+        && String(payout.address ?? '').toLowerCase() === String(order.address ?? '').toLowerCase()
         // unique_external_id (our order id, embedded at payout creation) is what proves identity here; the amount is a
         // redundant guard and is only enforced when both sides parse to a finite number, so a missing provider amount
         // cannot crash resolution.
-        && (() => { const a = finiteDecimal(result.amount); const n = finiteDecimal(order.net); return a === null || n === null ? true : a.eq(n); })();
+        && (() => { const a = finiteDecimal(payout.amount); const n = finiteDecimal(order.net); return a === null || n === null ? true : a.eq(n); })();
     if (!identityMatches) {
       await this.db.collection('finance_resolution_requests').updateOne({ _id: request._id, status: 'pending' },
         { $set: { status: 'rejected', reasonCode: 'PROVIDER_IDENTITY_NOT_PROVEN', completedAt: new Date() } });
@@ -259,7 +270,7 @@ export class PaymentsWorker {
     }
     await this.ledger.transaction(async session => {
       const bound = await this.db.collection('finance_orders').updateOne({ _id: order._id, status: 'uncertain', providerId: { $exists: false } },
-        { $set: { providerId: request.providerId, ...(result.batch_withdrawal_id ? { batchId: String(result.batch_withdrawal_id) } : {}), resolutionRequestId: request._id } }, { session });
+        { $set: { providerId: request.providerId, ...((payout?.batch_withdrawal_id ?? result.batch_withdrawal_id) ? { batchId: String(payout?.batch_withdrawal_id ?? result.batch_withdrawal_id) } : {}), resolutionRequestId: request._id } }, { session });
       if (!bound.modifiedCount) return;
       await this.db.collection('finance_resolution_requests').updateOne({ _id: request._id, status: 'pending' },
         { $set: { status: 'verified', completedAt: new Date() } }, { session });
@@ -398,29 +409,32 @@ export class PaymentsWorker {
     await assertWithdrawalAuthorization(this.db, order);
     const token = await this.provider.authenticate();
     const result = await this.provider.payout(order.providerId, token);
+    // GET /payout/{id} may answer with the single payout object OR a batch wrapper { id, withdrawals: [...] }. Take
+    // the withdrawal that is ours (matched by the payout id we stored / our order id), never the batch envelope —
+    // reading identity from the envelope is what produced "id=false currency=false address=false" on a valid payout.
+    const payout = ourPayout(result, order.providerId, String(order._id));
+    if (!payout) {
+      throw new Error(`PAYOUT_NOT_FOUND providerId=${order.providerId} topKeys=${Object.keys(result ?? {}).join(',')} withdrawalIds=${(Array.isArray(result?.withdrawals) ? result.withdrawals : []).map((w: any) => w?.id).join(',')}`);
+    }
     // Currency and on-chain address are case-insensitive identifiers: an EVM address differs only by its EIP-55
     // checksum case, and NOWPayments echoes both back in a different case than we submitted. Comparing them exactly
     // would make a correctly-sent, already-finished payout fail reconciliation forever (status stuck, ledger never
-    // settled). Identity is still pinned by the payout id and the exact net amount.
-    const sameId = String(result.id) === order.providerId;
-    const sameCurrency = String(result.currency ?? '').toLowerCase() === String(order.currency ?? '').toLowerCase();
-    const sameAddress = String(result.address ?? '').toLowerCase() === String(order.address ?? '').toLowerCase();
-    // The payout id, currency and destination address already pin this record to our order. The amount is a redundant
-    // cross-check. The provider does not always echo an `amount` on GET /payout, and parsing an absent value with
-    // Decimal() used to crash reconciliation ("Invalid argument: undefined") and stall the order forever. So compare
-    // the amount only when BOTH sides parse to a finite number; otherwise skip that one guard (logging the payload
-    // shape) and rely on the id/currency/address match. The ledger settlement always uses our stored order amounts,
-    // never the provider's, so skipping this check does not affect any balance.
-    const providerAmount = finiteDecimal(result.amount ?? result.net_amount ?? result.withdrawals?.[0]?.amount);
+    // settled). Identity is already pinned by the matched payout id above; the amount is a redundant cross-check, and
+    // the provider does not always echo an `amount`, so parsing an absent value with Decimal() must not crash and
+    // stall the order. Compare the amount only when BOTH sides parse to a finite number; otherwise skip that one
+    // guard (logging the shape). The ledger settlement always uses our stored order amounts, never the provider's.
+    const sameCurrency = String(payout.currency ?? '').toLowerCase() === String(order.currency ?? '').toLowerCase();
+    const sameAddress = String(payout.address ?? '').toLowerCase() === String(order.address ?? '').toLowerCase();
+    const providerAmount = finiteDecimal(payout.amount ?? payout.net_amount);
     const orderNet = finiteDecimal(order.net);
     const sameAmount = providerAmount !== null && orderNet !== null ? providerAmount.eq(orderNet) : true;
     if (providerAmount === null || orderNet === null) {
-      this.logger.warn(`event=payout_amount_uncheckable id=${order._id} providerAmount=${JSON.stringify(result.amount)} net=${JSON.stringify(order.net)} keys=${Object.keys(result).join(',')}`);
+      this.logger.warn(`event=payout_amount_uncheckable id=${order._id} providerAmount=${JSON.stringify(payout.amount)} net=${JSON.stringify(order.net)} keys=${Object.keys(payout).join(',')}`);
     }
-    if (!sameId || !sameCurrency || !sameAddress || !sameAmount) {
-      throw new Error(`PAYOUT_MISMATCH id=${sameId} currency=${sameCurrency} address=${sameAddress} amount=${sameAmount}`);
+    if (!sameCurrency || !sameAddress || !sameAmount) {
+      throw new Error(`PAYOUT_MISMATCH currency=${sameCurrency} address=${sameAddress} amount=${sameAmount}`);
     }
-    const status = String(result.status ?? result.payout_status).toLowerCase();
+    const status = String(payout.status ?? payout.payout_status ?? result.status ?? result.payout_status).toLowerCase();
     if (order.status === 'verification_pending' && ['new', 'creating', 'waiting'].includes(status)) {
       const seed = this.config.get<string>('NOWPAYMENTS_PAYOUT_TOTP_SECRET');
       if (!seed || this.config.get('PAYMENTS_WITHDRAWALS_ENABLED') !== 'true') return;

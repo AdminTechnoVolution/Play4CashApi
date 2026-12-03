@@ -698,6 +698,25 @@ suite('MongoDB financial transactions and restart recovery', () => {
     expect((await db.collection('finance_orders').findOne({ _id: order._id }))?.status).toBe('confirmed');
     expect(await ledger.balances(userId)).toMatchObject({ available: '89.000000', reserved: '0.000000' });
   });
+  it('settles when the provider returns a batch wrapper and our withdrawal is nested in withdrawals[]', async () => {
+    await fund('100');
+    const checksum = '0x7067B1Fc6A5af4A6E6D9138D93c520909781F8d3';
+    const order: any = { _id: new Types.ObjectId(), userId, kind: 'withdrawal', key: 'withdraw-batch-key', amount: '11.000000',
+      fee: '1.000000', net: '10.000000', currency: 'usdtmatic', address: checksum, status: 'verification_pending', providerId: 'payout-nested', batchId: 'batch-9' };
+    await db.collection('finance_orders').insertOne(order);
+    await ledger.transaction(s => ledger.post(`withdrawal:reserve:${order._id}`, [
+      { account: `user:${userId}:available`, amount: '-11' }, { account: `user:${userId}:withdrawals`, amount: '11' },
+    ], s));
+    await sealWithdrawal(order);
+    // Batch envelope: top-level id/currency/address belong to the batch; ours is inside withdrawals[], address lowercased.
+    provider.payout.mockResolvedValue({ id: 'batch-9', withdrawals: [
+      { id: 'other-payout', currency: 'usdtmatic', address: '0xdead', amount: '1', status: 'finished' },
+      { id: 'payout-nested', unique_external_id: String(order._id), currency: 'USDTMATIC', address: checksum.toLowerCase(), amount: '10', status: 'finished' },
+    ] });
+    await Promise.all(Array.from({ length: 5 }, () => worker.reconcileWithdrawal(order)));
+    expect((await db.collection('finance_orders').findOne({ _id: order._id }))?.status).toBe('confirmed');
+    expect(await ledger.balances(userId)).toMatchObject({ available: '89.000000', reserved: '0.000000' });
+  });
   it.each(['timeout', 'rejected'])('retains payout IDs when verification returns %s instead of refunding an accepted batch', async failure => {
     await fund('100');
     const order: any = { _id: new Types.ObjectId(), userId, kind: 'withdrawal', key: 'verify-failed-key',
