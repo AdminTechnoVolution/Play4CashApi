@@ -654,6 +654,22 @@ suite('MongoDB financial transactions and restart recovery', () => {
     expect((await ledger.balances(userId)).available).toBe('100.000000');
     expect((await ledger.balances(userId)).reserved).toBe('0.000000');
   });
+  it('settles a finished payout even when the provider echoes the address in a different case', async () => {
+    await fund('100');
+    const checksum = '0x7067B1Fc6A5af4A6E6D9138D93c520909781F8d3';
+    const order: any = { _id: new Types.ObjectId(), userId, kind: 'withdrawal', key: 'withdraw-case-key', amount: '11.000000',
+      fee: '1.000000', net: '10.000000', currency: 'usdtmatic', address: checksum, status: 'processing', providerId: 'payout-case' };
+    await db.collection('finance_orders').insertOne(order);
+    await ledger.transaction(s => ledger.post(`withdrawal:reserve:${order._id}`, [
+      { account: `user:${userId}:available`, amount: '-11' }, { account: `user:${userId}:withdrawals`, amount: '11' },
+    ], s));
+    await sealWithdrawal(order);
+    // NOWPayments returns the EVM address lowercased and the currency uppercased — same payout, different case.
+    provider.payout.mockResolvedValue({ id: 'payout-case', currency: 'USDTMATIC', address: checksum.toLowerCase(), amount: '10', status: 'finished' });
+    await Promise.all(Array.from({ length: 5 }, () => worker.reconcileWithdrawal(order)));
+    expect((await db.collection('finance_orders').findOne({ _id: order._id }))?.status).toBe('confirmed');
+    expect(await ledger.balances(userId)).toMatchObject({ available: '89.000000', reserved: '0.000000' });
+  });
   it.each(['timeout', 'rejected'])('retains payout IDs when verification returns %s instead of refunding an accepted batch', async failure => {
     await fund('100');
     const order: any = { _id: new Types.ObjectId(), userId, kind: 'withdrawal', key: 'verify-failed-key',
