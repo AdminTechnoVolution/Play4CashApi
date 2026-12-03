@@ -698,6 +698,33 @@ suite('MongoDB financial transactions and restart recovery', () => {
     expect((await db.collection('finance_orders').findOne({ _id: order._id }))?.status).toBe('confirmed');
     expect(await ledger.balances(userId)).toMatchObject({ available: '89.000000', reserved: '0.000000' });
   });
+  it('stores the on-chain hash while sending, keeps it on settlement and backfills it after finished', async () => {
+    await fund('100');
+    const checksum = '0x7067B1Fc6A5af4A6E6D9138D93c520909781F8d3';
+    const hash = '0x' + 'cd34'.repeat(16);
+    const order: any = { _id: new Types.ObjectId(), userId, kind: 'withdrawal', key: 'withdraw-hash-key', amount: '11.000000',
+      fee: '1.000000', net: '10.000000', network: 'POLYGON', currency: 'usdtmatic', address: checksum, status: 'processing', providerId: 'payout-hash' };
+    await db.collection('finance_orders').insertOne(order);
+    await ledger.transaction(s => ledger.post(`withdrawal:reserve:${order._id}`, [
+      { account: `user:${userId}:available`, amount: '-11' }, { account: `user:${userId}:withdrawals`, amount: '11' },
+    ], s));
+    await sealWithdrawal(order);
+    provider.payout.mockResolvedValue({ id: 'payout-hash', currency: 'usdtmatic', address: checksum, amount: '10', status: 'sending', hash });
+    await worker.reconcileWithdrawal(order);
+    let stored = await db.collection('finance_orders').findOne({ _id: order._id });
+    expect(stored).toMatchObject({ status: 'processing', txHash: hash });
+    // finished without hash must not erase the stored one
+    provider.payout.mockResolvedValue({ id: 'payout-hash', currency: 'usdtmatic', address: checksum, amount: '10', status: 'finished' });
+    await worker.reconcileWithdrawal(stored);
+    stored = await db.collection('finance_orders').findOne({ _id: order._id });
+    expect(stored).toMatchObject({ status: 'confirmed', txHash: hash });
+    // a confirmed order without hash is backfilled, without touching status or ledger
+    await db.collection('finance_orders').updateOne({ _id: order._id }, { $unset: { txHash: '' } });
+    provider.payout.mockResolvedValue({ id: 'payout-hash', currency: 'usdtmatic', address: checksum, amount: '10', status: 'finished', hash });
+    await worker.refreshWithdrawalHash(await db.collection('finance_orders').findOne({ _id: order._id }));
+    expect(await db.collection('finance_orders').findOne({ _id: order._id })).toMatchObject({ status: 'confirmed', txHash: hash });
+    expect(await ledger.balances(userId)).toMatchObject({ available: '89.000000', reserved: '0.000000' });
+  });
   it('settles when the provider returns a batch wrapper and our withdrawal is nested in withdrawals[]', async () => {
     await fund('100');
     const checksum = '0x7067B1Fc6A5af4A6E6D9138D93c520909781F8d3';

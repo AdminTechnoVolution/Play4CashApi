@@ -7,6 +7,7 @@ import { RateLimit } from '../../common/rate-limit/rate-limit.decorator';
 import { PaymentsService } from './payments.service';
 import { LedgerService } from './ledger.service';
 import { PaymentsPolicy } from './payments-policy.service';
+import { ChainStatusService } from './chain-status.service';
 class DepositDto {
   @IsString() @Length(2, 30) network: string;
   @IsString() @Matches(/^\d{1,18}(\.\d{1,6})?$/) amount: string;
@@ -28,11 +29,13 @@ class ReturnRequestDto {
 @Controller('payments')
 export class PaymentsController {
   constructor(private readonly payments: PaymentsService, private readonly ledger: LedgerService,
-    private readonly policy: PaymentsPolicy) {}
+    private readonly policy: PaymentsPolicy, private readonly chain: ChainStatusService) {}
   @Get('networks') networks() { return this.payments.networkOptions(); }
   @Get('balance') balance(@CurrentUser() user: JwtPayload) { return this.ledger.balances(user.id); }
   @Get('limits') limits() { return { depositLimit24h: this.policy.depositLimit24h(), sandbox: this.policy.mode() !== 'live' }; }
   @Get('orders') history(@CurrentUser() user: JwtPayload) { return this.payments.history(user.id); }
+  @Get('orders/:id/chain') @RateLimit({ limit: 30, ttlMs: 60000 })
+  chainStatus(@CurrentUser() user: JwtPayload, @Param() params: OrderParams) { return this.chain.withdrawalStatus(user.id, params.id); }
   @Get('orders/:id') get(@CurrentUser() user: JwtPayload, @Param() params: OrderParams) { return this.payments.get(user.id, params.id); }
   @Post('fund-return-requests') @RateLimit({ limit: 3, ttlMs: 60000 })
   requestReturn(@CurrentUser() user: JwtPayload, @Body() dto: ReturnRequestDto, @Headers('idempotency-key') key: string) {

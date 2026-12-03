@@ -146,6 +146,7 @@ export class PaymentsService implements OnModuleInit {
       amount: order.amount, credited: order.credited, fee: order.fee, net: order.net, status: order.status,
       address: order.address, payAmount: order.payAmount, expectedCredit: order.expectedCredit, expiresAt: order.expiresAt,
       createdAt: order.createdAt, reviewReason: order.reviewReason,
+      ...(order.kind === 'withdrawal' && order.txHash ? { txHash: order.txHash } : {}),
       ...(order.kind === 'deposit' && order.status === 'confirmed' && order.amountRelation < 0 ? { underpaid: true } : {}) };
   }
   async get(userId: string, id: string) {

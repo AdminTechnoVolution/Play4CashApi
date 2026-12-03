@@ -14,6 +14,7 @@ import { fingerprint } from './canonical';
 import { settleGameRoom } from './game-finance';
 import { totp } from './totp';
 import { DEFAULT_USDT_NETWORKS, PaymentsPolicy } from './payments-policy.service';
+import { extractTxHash } from './tx-hash';
 
 // NOWPayments settles every payment into the merchant's payout currency (e.g. USDTBSC deposits into USDTMATIC).
 // The ledger holds one USDT balance, so any USDT network is an acceptable settlement; nothing else is ever credited.
@@ -49,6 +50,9 @@ const ABSENCE_MAX_PAGES = 50;
 
 /** How long the worker keeps checking a cancelled deposit address for late funds (NOWPayments expires them sooner). */
 const CANCELLED_WATCH_MS = 8 * 86400000;
+
+/** NOWPayments may report `finished` before it exposes the on-chain hash; keep looking for it this long afterwards. */
+const HASH_BACKFILL_MS = 86400000;
 
 @Injectable()
 export class PaymentsWorker {
@@ -169,6 +173,14 @@ export class PaymentsWorker {
           }
         } catch (error) { this.logger.warn(`event=payment_reconcile_pending id=${order._id} ${describeError(error)}`); }
         finally { await this.db.collection('finance_orders').updateOne({ _id: order._id }, { $set: { checkedAt: new Date() } }); }
+      }
+      const missingHash = await this.db.collection('finance_orders').find({ kind: 'withdrawal', status: 'confirmed',
+        providerId: { $exists: true }, txHash: { $exists: false }, confirmedAt: { $gte: new Date(Date.now() - HASH_BACKFILL_MS) } })
+        .sort({ hashCheckedAt: 1, confirmedAt: 1 }).limit(20).toArray();
+      for (const order of missingHash) {
+        try { await this.refreshWithdrawalHash(order); }
+        catch (error) { this.logger.warn(`event=payout_hash_pending id=${order._id} ${describeError(error)}`); }
+        finally { await this.db.collection('finance_orders').updateOne({ _id: order._id }, { $set: { hashCheckedAt: new Date() } }); }
       }
     } finally { this.running = false; }
   }
@@ -434,6 +446,7 @@ export class PaymentsWorker {
     if (!sameCurrency || !sameAddress || !sameAmount) {
       throw new Error(`PAYOUT_MISMATCH currency=${sameCurrency} address=${sameAddress} amount=${sameAmount}`);
     }
+    const txHash = await this.storeTxHash(order, payout);
     const status = String(payout.status ?? payout.payout_status ?? result.status ?? result.payout_status).toLowerCase();
     if (order.status === 'verification_pending' && ['new', 'creating', 'waiting'].includes(status)) {
       const seed = this.config.get<string>('NOWPAYMENTS_PAYOUT_TOTP_SECRET');
@@ -444,7 +457,7 @@ export class PaymentsWorker {
     await this.ledger.transaction(async session => {
       const claimed = await this.db.collection('finance_orders').findOneAndUpdate({ _id: order._id,
         status: { $in: ['verification_pending', 'processing', 'uncertain'] } },
-        { $set: { status: status === 'finished' ? 'confirmed' : 'rejected', confirmedAt: new Date() } }, { session, returnDocument: 'after' });
+        { $set: { status: status === 'finished' ? 'confirmed' : 'rejected', confirmedAt: new Date(), ...(txHash ? { txHash } : {}) } }, { session, returnDocument: 'after' });
       if (!claimed) return;
       if (status === 'finished') await this.db.collection('users').updateOne({ _id: new Types.ObjectId(order.userId) }, { $inc: { total_witdrawal: Types.Decimal128.fromString(order.amount) } }, { session });
       await this.ledger.post(`withdrawal:settle:${order._id}`, [
@@ -452,6 +465,25 @@ export class PaymentsWorker {
         { account: status === 'finished' ? 'external:nowpayments' : `user:${order.userId}:available`, amount: order.amount },
       ], session);
     });
+  }
+
+  /** Persists the payout's on-chain hash once the provider exposes it, so the user can verify delivery on-chain. */
+  private async storeTxHash(order: any, payout: any): Promise<string | null> {
+    const txHash = extractTxHash(payout);
+    if (!txHash || txHash === order.txHash) return txHash;
+    await this.db.collection('finance_orders').updateOne({ _id: order._id, kind: 'withdrawal' }, { $set: { txHash, txHashAt: new Date() } });
+    this.logger.log(`event=payout_hash id=${order._id} hash=${txHash}`);
+    return txHash;
+  }
+
+  /** Looks up the hash of an already-settled payout. Read-only towards status and ledger. */
+  async refreshWithdrawalHash(order: any) {
+    const token = await this.provider.authenticate();
+    const result = await this.provider.payout(order.providerId, token);
+    const payout = ourPayout(result, order.providerId, String(order._id));
+    if (!payout) throw new Error(`PAYOUT_NOT_FOUND providerId=${order.providerId}`);
+    if (String(payout.address ?? '').toLowerCase() !== String(order.address ?? '').toLowerCase()) throw new Error('PAYOUT_MISMATCH address=false');
+    await this.storeTxHash(order, payout);
   }
 
   @Cron('0 0 3 * * *', { timeZone: 'UTC' })

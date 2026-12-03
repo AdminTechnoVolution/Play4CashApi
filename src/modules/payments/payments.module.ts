@@ -8,8 +8,9 @@ import { PaymentsPolicy } from './payments-policy.service';
 import { NowPaymentsClient } from './nowpayments.client';
 import { PaymentsController } from './payments.controller';
 import { PaymentsDashboardController } from './payments-dashboard.controller';
+import { ChainStatusService } from './chain-status.service';
 @Global()
 @Module({ imports: [EmailModule, AdminAuthModule], controllers: [PaymentsController, PaymentsAdminController, PaymentsDashboardController],
-  providers: [LedgerService, PaymentsService, PaymentsPolicy, NowPaymentsClient],
+  providers: [LedgerService, PaymentsService, PaymentsPolicy, NowPaymentsClient, ChainStatusService],
   exports: [LedgerService, NowPaymentsClient, PaymentsService, PaymentsPolicy], })
 export class PaymentsModule {}
